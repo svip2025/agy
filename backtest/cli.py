@@ -103,6 +103,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Intra-bar SL/TP/trail order. See BACKTEST.md.")
     p.add_argument("--expire-mode", choices=(S.EXPIRE_REFRESH, S.EXPIRE_FROM_ARM), default=S.EXPIRE_REFRESH,
                    help="refresh = live planner (expires rewritten while the plan is re-emitted). from-arm = expire from first hang.")
+    p.add_argument("--fixed-slot", action="store_true",
+                   help="Use fixed 1000 USDC slot margin instead of dynamic 1/5 of current wallet balance.")
     p.add_argument("--cache-dir", default=None, help="Default: <this directory>/backtest_data/")
     p.add_argument("--cache-only", action="store_true", help="Do not hit the network; fail if the cache cannot cover the range.")
     p.add_argument("--out", default=None, help="Directory for summary/trades/equity JSON. Default: <cache-dir>/runs/<utc stamp>/")
@@ -275,6 +277,7 @@ def main(argv=None) -> int:
         expire_mode=args.expire_mode,
         trade_from_ms=start_ms,
         symbol_specs=specs,
+        dynamic_slot=not bool(args.fixed_slot),
     )
     result = S.run_backtest(k1, k4, funding=fr, config=cfg)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")

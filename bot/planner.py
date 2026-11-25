@@ -109,6 +109,7 @@ def preserve_plan_expiries(plans: dict | None, prior_plans: dict | None) -> dict
 def evaluate(positions=None, invalidated=None, prior_plans=None) -> dict:
     positions = positions if positions is not None else []
     eq = usdc_equity()
+    slot_usdc = R.slot_usdc_for_balance(eq)
     plans: dict = {}
     reasons = []
     marks, spots = {}, {}
@@ -119,7 +120,7 @@ def evaluate(positions=None, invalidated=None, prior_plans=None) -> dict:
         m = mark_price(sym)
         marks[sym] = m
         spots[sym] = float(e.price(sym))
-        sides, reason = R.build_plans_for_symbol(sym, k1, k4, m)
+        sides, reason = R.build_plans_for_symbol(sym, k1, k4, m, slot_usdc=slot_usdc)
         if sides:
             sides = G.attach_fail_t(sides, R.closed_only(k1))
             sides, blocked = G.filter_invalidated_sides(sym, sides, invalidated)
@@ -135,7 +136,7 @@ def evaluate(positions=None, invalidated=None, prior_plans=None) -> dict:
             continue
         reserved.add(sym)
         created = _now().isoformat(timespec="seconds")
-        entry = {"created": created, "rules": R.VERSION, "slot_usdc": R.SLOT_USDC}
+        entry = {"created": created, "rules": R.VERSION, "slot_usdc": round(slot_usdc, 4)}
         for side, p in sides.items():
             exp_h = p.get("expire_h", 8)
             expires = (_now() + dt.timedelta(hours=exp_h)).isoformat(timespec="seconds")
@@ -151,7 +152,7 @@ def evaluate(positions=None, invalidated=None, prior_plans=None) -> dict:
         "asof": _now().isoformat(timespec="seconds"),
         "equity": eq,
         "base_principal": R.BASE_PRINCIPAL,
-        "slot_usdc": R.SLOT_USDC,
+        "slot_usdc": round(slot_usdc, 4),
         "slots_used": R.slots_used(positions, reserved),
         "plans": plans,
         "flat_reason": "" if plans else flat,

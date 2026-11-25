@@ -201,6 +201,28 @@ class NotifyFingerprintAndScriptsTests(unittest.TestCase):
         self.assertEqual(sides, {})
         self.assertIn("regime blocked", reason)
 
+    def test_dynamic_slot_one_fifth_balance_sizing(self):
+        self.assertAlmostEqual(R.slot_usdc_for_balance(5000.0), 1000.0)
+        self.assertAlmostEqual(R.slot_usdc_for_balance(2500.0), 500.0)
+        self.assertAlmostEqual(R.slot_usdc_for_balance(10000.0), 2000.0)
+        self.assertEqual(R.slot_usdc_for_balance(0.0), 0.0)
+        self.assertEqual(R.slot_usdc_for_balance(None), R.SLOT_USDC)
+
+        sl, _ = R.stops_from_trigger("ETHUSDC", "short", 2000.0)
+        sz_half = R.size_order("ETHUSDC", 2000.0, sl, slot_usdc=R.slot_usdc_for_balance(2500.0))
+        self.assertIsNotNone(sz_half)
+        self.assertEqual(sz_half["slot_usdc"], 500.0)
+        self.assertEqual(sz_half["loss_cap"], 250.0)
+        self.assertLessEqual(sz_half["risk_usd"], 250.0)
+        self.assertAlmostEqual(sz_half["qty"], 2.5, places=3)
+
+        sz_double = R.size_order("ETHUSDC", 2000.0, sl, slot_usdc=R.slot_usdc_for_balance(10000.0))
+        self.assertIsNotNone(sz_double)
+        self.assertEqual(sz_double["slot_usdc"], 2000.0)
+        self.assertEqual(sz_double["loss_cap"], 1000.0)
+        self.assertLessEqual(sz_double["risk_usd"], 1000.0)
+        self.assertAlmostEqual(sz_double["qty"], 10.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

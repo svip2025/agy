@@ -126,16 +126,27 @@ def overlay_rules(specs: dict[str, SymbolSpec]):
         R.SYMBOLS = orig_symbols
 
 
-def build_plans(sym: str, k1_incl: list, k4_incl: list, mark: float, allow_compression: bool) -> tuple[dict, str]:
+def build_plans(
+    sym: str,
+    k1_incl: list,
+    k4_incl: list,
+    mark: float,
+    allow_compression: bool,
+    slot_usdc: float | None = None,
+) -> tuple[dict, str]:
     """Same as rules.build_plans_for_symbol, but can skip Entry A when width is unscoped."""
     if allow_compression:
-        return R.build_plans_for_symbol(sym, k1_incl, k4_incl, mark)
+        return R.build_plans_for_symbol(sym, k1_incl, k4_incl, mark, slot_usdc=slot_usdc)
     if sym not in R.SYMBOLS:
         return {}, f"{sym} not in scope"
     c1 = R.closed_only(k1_incl)
+    c4 = R.closed_only(k4_incl)
     if len(c1) < 16:
         return {}, "insufficient closed 1H bars"
-    pf = R.detect_pullback_fail(sym, c1, mark)
+    ok_regime, regime_note = R.regime_allows_entry(c4)
+    if not ok_regime:
+        return {}, f"{sym} regime blocked: {regime_note}; mark={mark}"
+    pf = R.detect_pullback_fail(sym, c1, mark, slot_usdc=slot_usdc)
     if pf and pf.get("sides"):
         return pf["sides"], f"{sym} pullback_fail armed"
     return {}, (
@@ -290,6 +301,7 @@ class BacktestConfig:
     expire_mode: str = EXPIRE_REFRESH
     trade_from_ms: int | None = None  # bars before this are warmup only
     symbol_specs: dict | None = None  # optional {sym: SymbolSpec}; filled by run_backtest
+    dynamic_slot: bool = True  # True: slot_usdc = wallet / N_SLOTS (1/5 balance); False: fixed SLOT_USDC
 
 
 @dataclass
@@ -776,7 +788,8 @@ class Simulator:
     def evaluate_symbol(self, sym: str, k1_incl: list, k4_incl: list, mark: float, now_ms: int) -> str:
         sp = self.specs.get(sym)
         allow_comp = bool(sp is None or sp.compress_width is not None)
-        sides, reason = build_plans(sym, k1_incl, k4_incl, mark, allow_compression=allow_comp)
+        slot = R.slot_usdc_for_balance(self.wallet) if self.cfg.dynamic_slot else R.SLOT_USDC
+        sides, reason = build_plans(sym, k1_incl, k4_incl, mark, allow_compression=allow_comp, slot_usdc=slot)
         if sides:
             sides = G.attach_fail_t(sides, R.closed_only(k1_incl))
             sides, blocked = G.filter_invalidated_sides(sym, sides, self.invalidated)
@@ -999,6 +1012,7 @@ def _run_backtest_inner(
             "use_funding": cfg.use_funding,
             "path": cfg.path,
             "expire_mode": cfg.expire_mode,
+            "dynamic_slot": cfg.dynamic_slot,
             "trade_from_ms": cfg.trade_from_ms,
             "rules": R.VERSION,
             "symbol_specs": {

@@ -126,34 +126,48 @@ def stops_from_trigger(sym: str, side: str, trigger: float) -> tuple[float, floa
     return float(fmt_price(sl, sym)), float(fmt_price(tp, sym))
 
 
-def size_order(sym: str, entry: float, sl: float) -> dict[str, Any] | None:
-    """Size one slot at fixed 10x: qty = floor(SLOT_USDC * 10 / entry), loss at SL ≤ LOSS_CAP."""
+def slot_usdc_for_balance(balance: float | None) -> float:
+    """Per-slot margin = 1/N_SLOTS (1/5) of current balance; falls back to SLOT_USDC if None."""
+    if balance is None:
+        return SLOT_USDC
+    b = float(balance)
+    if b <= 0:
+        return 0.0
+    return b / float(N_SLOTS)
+
+
+def size_order(sym: str, entry: float, sl: float, slot_usdc: float | None = None) -> dict[str, Any] | None:
+    """Size one slot at fixed 10x: qty = floor(slot_usdc * 10 / entry), loss at SL ≤ 50% of slot_usdc."""
     if entry <= 0:
         return None
     dist = abs(entry - sl)
     if dist <= 0:
         return None
+    slot = SLOT_USDC if slot_usdc is None else float(slot_usdc)
+    if slot <= 0:
+        return None
+    loss_cap = slot * SLOT_LOSS_PCT
     lev = int(min(MAX_LEVERAGE, FIXED_LEVERAGE))
-    qty = floor_qty(SLOT_USDC * lev / entry, sym)
-    # Tick-rounded SL can make qty * dist slightly exceed 500; shrink one step at a time.
+    qty = floor_qty(slot * lev / entry, sym)
+    # Tick-rounded SL can make qty * dist slightly exceed loss_cap; shrink one step at a time.
     step = QTY_STEP[sym]
-    while qty >= MIN_QTY[sym] and qty * dist > LOSS_CAP:
+    while qty >= MIN_QTY[sym] and qty * dist > loss_cap:
         qty = floor_qty(qty - step, sym)
     if qty < MIN_QTY[sym] or qty * entry < MIN_NOTIONAL[sym]:
         return None
     actual_loss = qty * dist
-    if actual_loss > LOSS_CAP:
+    if actual_loss > loss_cap:
         return None
     notional = qty * entry
     margin = notional / lev if lev else notional
-    if margin > SLOT_USDC * 1.001:
-        qty = floor_qty(SLOT_USDC * lev / entry, sym)
-        while qty >= MIN_QTY[sym] and qty * dist > LOSS_CAP:
+    if margin > slot * 1.001:
+        qty = floor_qty(slot * lev / entry, sym)
+        while qty >= MIN_QTY[sym] and qty * dist > loss_cap:
             qty = floor_qty(qty - step, sym)
         if qty < MIN_QTY[sym] or qty * entry < MIN_NOTIONAL[sym]:
             return None
         actual_loss = qty * dist
-        if actual_loss > LOSS_CAP:
+        if actual_loss > loss_cap:
             return None
         notional = qty * entry
         margin = notional / lev
@@ -163,8 +177,8 @@ def size_order(sym: str, entry: float, sl: float) -> dict[str, Any] | None:
         "risk_usd": round(actual_loss, 4),
         "notional": round(notional, 4),
         "margin_usd": round(margin, 4),
-        "slot_usdc": SLOT_USDC,
-        "loss_cap": LOSS_CAP,
+        "slot_usdc": round(slot, 4),
+        "loss_cap": round(loss_cap, 4),
         "tp_dist": MIN_RR * dist,
         "stop_pct": STOP_PCT,
     }
@@ -205,7 +219,7 @@ def _tp(side: str, entry: float, sl: float, sym: str) -> float:
     return round_tick(entry - MIN_RR * dist, sym)
 
 
-def detect_compression(sym: str, candles: list[dict], ref_4h_close: float | None = None) -> dict | None:
+def detect_compression(sym: str, candles: list[dict], ref_4h_close: float | None = None, slot_usdc: float | None = None) -> dict | None:
     n = len(candles)
     if n < COMPRESS_MIN_BARS * 2:
         return None
@@ -240,7 +254,7 @@ def detect_compression(sym: str, candles: list[dict], ref_4h_close: float | None
     plans = {}
     for side, trig in (("long", long_trig), ("short", short_trig)):
         sl, tp = stops_from_trigger(sym, side, trig)
-        sz = size_order(sym, trig, sl)
+        sz = size_order(sym, trig, sl, slot_usdc=slot_usdc)
         if not sz:
             continue
         plans[side] = {
@@ -273,7 +287,7 @@ def _median(xs: list[float]) -> float:
     return s[m] if len(s) % 2 else 0.5 * (s[m - 1] + s[m])
 
 
-def detect_pullback_fail(sym: str, candles: list[dict], mark: float) -> dict | None:
+def detect_pullback_fail(sym: str, candles: list[dict], mark: float, slot_usdc: float | None = None) -> dict | None:
     n = len(candles)
     # Need swing window + break + >=2 post bars (retest+fail). Lookback is opportunistic.
     if n < PF_SWING + 5:
@@ -308,7 +322,7 @@ def detect_pullback_fail(sym: str, candles: list[dict], mark: float) -> dict | N
             sl, tp = stops_from_trigger(sym, "short", trig)
             if mark <= trig:
                 continue
-            sz = size_order(sym, trig, sl)
+            sz = size_order(sym, trig, sl, slot_usdc=slot_usdc)
             if not sz:
                 continue
             found = {
@@ -343,7 +357,7 @@ def detect_pullback_fail(sym: str, candles: list[dict], mark: float) -> dict | N
             sl, tp = stops_from_trigger(sym, "long", trig)
             if mark >= trig:
                 continue
-            sz = size_order(sym, trig, sl)
+            sz = size_order(sym, trig, sl, slot_usdc=slot_usdc)
             if not sz:
                 continue
             found = {
@@ -397,6 +411,7 @@ def build_plans_for_symbol(
     candles_1h_incl_forming: list,
     candles_4h_incl_forming: list,
     mark: float,
+    slot_usdc: float | None = None,
 ) -> tuple[dict, str]:
     if sym not in SYMBOLS:
         return {}, f"{sym} not in scope"
@@ -409,11 +424,11 @@ def build_plans_for_symbol(
         return {}, f"{sym} regime blocked: {regime_note}; mark={mark}"
     ref4 = c4[-1]["c"] if c4 else None
 
-    pf = detect_pullback_fail(sym, c1, mark)
+    pf = detect_pullback_fail(sym, c1, mark, slot_usdc=slot_usdc)
     if pf and pf.get("sides"):
         return pf["sides"], f"{sym} pullback_fail armed"
 
-    comp = detect_compression(sym, c1, ref4)
+    comp = detect_compression(sym, c1, ref4, slot_usdc=slot_usdc)
     if comp and comp.get("sides"):
         return (
             comp["sides"],
