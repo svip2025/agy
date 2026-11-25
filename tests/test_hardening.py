@@ -1,0 +1,163 @@
+"""Tests for agy hardening fixes: atomic state IO, rule version parsing, plan expiry, fingerprint, scripts."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+import daemon as d
+import notify as N
+import planner as P
+import rules as R
+
+
+class RuleVersionTrailTests(unittest.TestCase):
+    def test_future_dates_months_years_and_double_digit_patch_enable_trail(self):
+        for v in (
+            "RULES_v2026-11-21.2",
+            "RULES_v2026-11-21.3",
+            "RULES_v2026-11-21.10",
+            "RULES_v2026-11-22.0",
+            "RULES_v2026-12-01.1",
+            "RULES_v2027-01-01.0",
+        ):
+            self.assertTrue(R.rules_enable_trail(v), f"expected True for {v}")
+
+    def test_older_missing_or_malformed_versions_disable_trail(self):
+        for v in (
+            None,
+            "",
+            "RULES_v2026-11-09.1",
+            "RULES_v2026-11-09.2",
+            "RULES_v2026-11-21.1",
+            "RULES_v2026-11-20.9",
+            "v2026-11-22.1",
+            "garbage",
+        ):
+            self.assertFalse(R.rules_enable_trail(v), f"expected False for {v!r}")
+
+
+class AtomicStateIOTests(unittest.TestCase):
+    def test_daemon_save_is_atomic_and_cleans_tmp_on_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "state.json")
+            with mock.patch.object(d, "STATE", path):
+                d.save({"equity": 5000.0, "protections": {"BTCUSDC": {"active": {"sl": 61000}}}})
+                self.assertEqual(d.load()["equity"], 5000.0)
+                self.assertEqual(os.listdir(td), ["state.json"])
+
+                # Serialization failure must not corrupt existing state.json or leave .tmp behind.
+                with self.assertRaises(TypeError):
+                    d.save({"bad": object()})
+                self.assertEqual(d.load()["equity"], 5000.0)
+                self.assertEqual(os.listdir(td), ["state.json"])
+
+    def test_planner_write_state_merge_is_atomic(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "state.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"protections": {"ETHUSDC": {"active": {"sl": 1700.0}}}}, f)
+            res = {
+                "plans": {},
+                "flat_reason": "no structure",
+                "equity": 5123.45,
+                "mark": {"ETHUSDC": 1800.0},
+                "spot": {"ETHUSDC": 1800.1},
+                "asof": "2026-11-26T04:00:00+08:00",
+                "slots_used": 0,
+                "reason_detail": ["none"],
+            }
+            with mock.patch.object(P, "STATE", path):
+                merged = P.write_state_merge(res)
+            self.assertEqual(merged["protections"]["ETHUSDC"]["active"]["sl"], 1700.0)
+            self.assertEqual(merged["equity"], 5123.45)
+            self.assertEqual(os.listdir(td), ["state.json"])
+
+
+class PlanExpiryPreservationTests(unittest.TestCase):
+    def test_preserve_plan_expiries_keeps_original_for_same_plan_id(self):
+        prior = {
+            "BTCUSDC": {
+                "created": "2026-11-26T00:00:00+08:00",
+                "long": {"plan_id": "BTCUSDC_long_compression_60000000", "expires": "2026-11-26T12:00:00+08:00"},
+                "short": {"plan_id": "BTCUSDC_short_compression_59000000", "expires": "2026-11-26T12:00:00+08:00"},
+            }
+        }
+        fresh = {
+            "BTCUSDC": {
+                "created": "2026-11-26T03:00:00+08:00",
+                "long": {"plan_id": "BTCUSDC_long_compression_60000000", "expires": "2026-11-26T15:00:00+08:00"},
+                "short": {"plan_id": "BTCUSDC_short_compression_58500000", "expires": "2026-11-26T15:00:00+08:00"},
+            }
+        }
+        out = P.preserve_plan_expiries(fresh, prior)
+        self.assertEqual(out["BTCUSDC"]["long"]["expires"], "2026-11-26T12:00:00+08:00")
+        self.assertEqual(out["BTCUSDC"]["short"]["expires"], "2026-11-26T15:00:00+08:00")
+        self.assertEqual(out["BTCUSDC"]["created"], "2026-11-26T00:00:00+08:00")
+
+    def test_sync_entries_cancels_resting_expired_order(self):
+        past = (dt.datetime.now().astimezone() - dt.timedelta(minutes=5)).isoformat(timespec="seconds")
+        pid = "BTCUSDC_short_compression_59000000"
+        plans = {
+            "BTCUSDC": {
+                "short": {
+                    "plan_id": pid,
+                    "trigger": 59000.0,
+                    "qty": 0.169,
+                    "sl": 61950.0,
+                    "tp": 53100.0,
+                    "expires": past,
+                    "status": "armed",
+                    "algoId": 777,
+                }
+            }
+        }
+        open_algos = [
+            {
+                "symbol": "BTCUSDC",
+                "algoId": 777,
+                "side": "SELL",
+                "orderType": "STOP_MARKET",
+                "triggerPrice": "59000.0",
+                "reduceOnly": False,
+                "clientAlgoId": d.client_id(pid),
+            }
+        ]
+        cancelled = []
+        s = {"protections": {"BTCUSDC": {"pending": {"short": {"side": "short", "sl": 61950.0}}}}}
+        with mock.patch.object(d, "pos", return_value=None), \
+             mock.patch.object(d, "algo_open_sym", side_effect=lambda sym: open_algos if sym == "BTCUSDC" else []), \
+             mock.patch.object(d, "cancel_algo", side_effect=lambda aid: cancelled.append(aid) or {"code": "200"}), \
+             mock.patch.object(d, "log"):
+            d.sync_entries(s, plans)
+        self.assertEqual(cancelled, [777])
+        self.assertNotIn("BTCUSDC", s.get("protections") or {})
+
+
+class NotifyFingerprintAndScriptsTests(unittest.TestCase):
+    def test_event_fingerprint_is_deterministic_sha256_hex(self):
+        ev_a = [{"kind": "position_opened", "symbol": "BTCUSDC", "after": {"amt": "0.1", "side": "long"}}]
+        ev_b = [{"symbol": "BTCUSDC", "after": {"side": "long", "amt": "0.1"}, "kind": "position_opened"}]
+        fp_a = N.event_fingerprint(ev_a)
+        fp_b = N.event_fingerprint(ev_b)
+        self.assertEqual(fp_a, fp_b)
+        self.assertEqual(len(fp_a), 32)
+        int(fp_a, 16)  # valid hex
+
+    def test_start_observe_script_has_no_hardcoded_ops_path(self):
+        with open(os.path.join(ROOT, "start_observe.sh"), encoding="utf-8") as f:
+            txt = f.read()
+        self.assertNotIn("/home/ops/paper-watch-local", txt)
+        self.assertIn("$ROOT/supervise_observe.sh", txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

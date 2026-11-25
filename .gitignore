@@ -1,0 +1,27 @@
+# Secrets & local runtime config
+.env
+webhook.json
+account.json
+state.json
+
+# Runtime logs, heartbeats, pids, backoff & notify state
+*.log
+*.out
+*.pid
+*.tmp
+heartbeat
+heartbeat.local
+observe-heartbeat
+observe-heartbeat.local
+backoff.json
+backoff.*.json
+notify_snapshot.json
+notify_alerts.jsonl
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+
+# Backtest cache and outputs (downloaded market data & run artifacts)
+backtest_data/
