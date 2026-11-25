@@ -60,6 +60,9 @@ COMPRESS_EXPIRE_H = 12
 PF_EXPIRE_H = 8
 PF_LOOKBACK_BREAK = 20
 PF_SWING = 8
+# 4H volatility regime gate: fixed 5% stop sits inside noise when 4H ATR14% > 3.0%.
+REGIME_4H_ATR_BARS = 14
+REGIME_4H_MAX_ATR_PCT = 0.030
 TICK = {"BTCUSDC": 0.1, "ETHUSDC": 0.01}
 QTY_STEP = {"BTCUSDC": 0.001, "ETHUSDC": 0.001}
 MIN_QTY = {"BTCUSDC": 0.001, "ETHUSDC": 0.001}
@@ -367,6 +370,28 @@ def detect_pullback_fail(sym: str, candles: list[dict], mark: float) -> dict | N
     return {"kind": "pullback_fail", "sides": {side: found}}
 
 
+def atr_pct_4h(candles_4h: list[dict], period: int = REGIME_4H_ATR_BARS) -> float | None:
+    """Mean 4H True Range over the last `period` closed bars divided by latest 4H close."""
+    if len(candles_4h) < period + 1:
+        return None
+    last_c = candles_4h[-1]["c"]
+    if last_c <= 0:
+        return None
+    trs = []
+    for i in range(len(candles_4h) - period, len(candles_4h)):
+        h, l, pc = candles_4h[i]["h"], candles_4h[i]["l"], candles_4h[i - 1]["c"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    return (sum(trs) / len(trs)) / last_c
+
+
+def regime_allows_entry(candles_4h: list[dict]) -> tuple[bool, str]:
+    """Block new entries when 4H volatility is too high for the fixed 5% slot stop."""
+    a4 = atr_pct_4h(candles_4h)
+    if a4 is not None and a4 > REGIME_4H_MAX_ATR_PCT:
+        return False, f"4H ATR14={a4*100:.2f}%>{REGIME_4H_MAX_ATR_PCT*100:.2f}%"
+    return True, ""
+
+
 def build_plans_for_symbol(
     sym: str,
     candles_1h_incl_forming: list,
@@ -379,6 +404,9 @@ def build_plans_for_symbol(
     c4 = closed_only(candles_4h_incl_forming)
     if len(c1) < 16:
         return {}, "insufficient closed 1H bars"
+    ok_regime, regime_note = regime_allows_entry(c4)
+    if not ok_regime:
+        return {}, f"{sym} regime blocked: {regime_note}; mark={mark}"
     ref4 = c4[-1]["c"] if c4 else None
 
     pf = detect_pullback_fail(sym, c1, mark)

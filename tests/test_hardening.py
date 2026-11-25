@@ -180,6 +180,27 @@ class NotifyFingerprintAndScriptsTests(unittest.TestCase):
         sim._apply_funding("BTCUSDC", hour_ms, 90000.0)
         self.assertAlmostEqual(sim.funding_paid, 0.9, places=6)
 
+    def test_4h_volatility_regime_filter_blocks_extreme_vol_only(self):
+        # Quiet 4H bars (~1.0% ATR): allowed
+        quiet_4h = [R.bar(100, 100.5, 99.5, 100, 10, i * 14400000) for i in range(20)]
+        ok_q, note_q = R.regime_allows_entry(quiet_4h)
+        self.assertTrue(ok_q)
+        self.assertEqual(note_q, "")
+        self.assertAlmostEqual(R.atr_pct_4h(quiet_4h), 0.01, places=4)
+
+        # Extreme 4H bars (~4.0% ATR > 3.0% cap): blocked
+        wild_4h = [R.bar(100, 102.0, 98.0, 100, 10, i * 14400000) for i in range(20)]
+        ok_w, note_w = R.regime_allows_entry(wild_4h)
+        self.assertFalse(ok_w)
+        self.assertIn("4H ATR14=", note_w)
+
+        # build_plans_for_symbol returns empty with regime reason when 4H is extreme
+        k1 = [[i * 3600000, 100, 100.2, 99.8, 100, 10, i * 3600000 + 3599999] for i in range(30)]
+        k4_wild = [[i * 14400000, 100, 102.0, 98.0, 100, 10, i * 14400000 + 14399999] for i in range(21)]
+        sides, reason = R.build_plans_for_symbol("ETHUSDC", k1, k4_wild, 100.0)
+        self.assertEqual(sides, {})
+        self.assertIn("regime blocked", reason)
+
 
 if __name__ == "__main__":
     unittest.main()
