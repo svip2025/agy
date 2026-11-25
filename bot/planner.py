@@ -6,12 +6,12 @@ import os
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import engine as e
-import rules as R
-import structure_guard as G
+from bot import engine as e
+from bot import rules as R
+from bot import structure_guard as G
+from bot.paths import RUNTIME_DIR, ensure_parent
 
-STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
+STATE = os.path.join(RUNTIME_DIR, "state.json")
 
 def _now():
     return dt.datetime.now().astimezone()
@@ -161,6 +161,7 @@ def evaluate(positions=None, invalidated=None, prior_plans=None) -> dict:
     }
 
 def _atomic_write_json(path: str, data: dict) -> None:
+    ensure_parent(path)
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:

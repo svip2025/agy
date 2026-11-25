@@ -8,7 +8,7 @@ import urllib.parse
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import engine as E
+from bot import engine as E
 
 
 def _q(url):

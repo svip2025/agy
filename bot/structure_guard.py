@@ -23,7 +23,7 @@ This is not a time-based cooldown.
 """
 from __future__ import annotations
 
-import rules as R
+from bot import rules as R
 
 KIND = "pullback_fail"
 

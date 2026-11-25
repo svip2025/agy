@@ -13,11 +13,11 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
-import engine as e
-import daemon as d
-import planner as P
-import notify as N
-import rules as R
+from bot import engine as e
+from bot import daemon as d
+from bot import planner as P
+from bot import notify as N
+from bot import rules as R
 
 BAN_MSG = "Way too many requests; IP(130.176.187.77) banned until {ms}. Please use the websocket for live updates to avoid bans."
 

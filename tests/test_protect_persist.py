@@ -6,8 +6,8 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import daemon as d
-import notify as N
+from bot import daemon as d
+from bot import notify as N
 
 
 ETH_PLAN = {

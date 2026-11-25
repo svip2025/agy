@@ -8,10 +8,10 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import rules as R
-import structure_guard as G
-import daemon as d
-import notify as N
+from bot import rules as R
+from bot import structure_guard as G
+from bot import daemon as d
+from bot import notify as N
 
 TZ = dt.timezone(dt.timedelta(hours=8))
 HERE = os.path.dirname(os.path.abspath(__file__))

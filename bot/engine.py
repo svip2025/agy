@@ -1,9 +1,10 @@
 import hmac,hashlib,time,urllib.request,urllib.error,urllib.parse,json,os,re,socket,threading
-import rules as R
+from bot import rules as R
+from bot.paths import RUNTIME_DIR, ensure_parent, resolve_config_file
 
 def _load_env():
     env = {}
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    path = resolve_config_file(".env")
     if os.path.isfile(path):
         with open(path, encoding="utf-8") as f:
             for l in f:
@@ -61,7 +62,7 @@ def _urlopen_deadline(req, timeout=REQ_TIMEOUT, deadline=REQ_DEADLINE):
 # only prolongs the ban, so all requests (signed and public) are refused
 # locally until the ban ends.
 # ---------------------------------------------------------------------------
-ROOT = os.path.dirname(os.path.abspath(__file__))
+ROOT = RUNTIME_DIR
 TESTNET_HOST = "testnet.binancefuture.com"
 
 
@@ -101,8 +102,9 @@ RL = {
 
 def _save_backoff():
     try:
+        ensure_parent(BACKOFF_PATH)
         tmp = BACKOFF_PATH + ".tmp"
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"until": RL["until"], "reason": RL["reason"]}, f)
         os.replace(tmp, BACKOFF_PATH)
     except OSError:

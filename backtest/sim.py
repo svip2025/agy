@@ -12,8 +12,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from typing import Any, Iterable
 
-import rules as R
-import structure_guard as G
+from bot import rules as R
+from bot import structure_guard as G
 
 # Match rules.FEE_ROUND_TRIP_PCT (0.08% bilateral ≈ 0.04% taker each side).
 DEFAULT_TAKER_FEE = 0.0004

@@ -22,9 +22,13 @@ UA = "paper-watch-backtest/RULES_v2026-11-21.2"
 INTERVAL_MS = {"1h": 3_600_000, "4h": 14_400_000, "5m": 300_000, "1d": 86_400_000}
 
 
+from bot.paths import DATA_DIR
+
+
 def default_cache_dir(root: str | None = None) -> str:
-    here = root or os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(here, "backtest_data")
+    if root:
+        return os.path.join(root, "backtest_data")
+    return DATA_DIR
 
 
 def _http_get(path: str, params: dict, timeout: float = 30.0) -> Any:

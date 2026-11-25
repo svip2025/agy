@@ -6,8 +6,10 @@ import os
 import re
 from typing import Any
 
+from bot.paths import RULES_DIR
+
 VERSION = "RULES_v2026-11-21.2"
-RULES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "RULES_v2026-11-21.2.md")
+RULES_PATH = os.path.join(RULES_DIR, "RULES_v2026-11-21.2.md")
 SYMBOLS = ("BTCUSDC", "ETHUSDC")
 
 # Risk — user 2026-11-21 (10x / 50% slot-stop). Entry triggers remain structural.

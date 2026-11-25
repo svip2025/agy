@@ -1,17 +1,20 @@
 #!/bin/bash
 # Keep the paper trading daemon alive.
-# Local export: cgroup move is optional (skipped if /sys/fs/cgroup/background is absent).
+# cgroup move is optional (skipped if /sys/fs/cgroup/background is absent).
 # A start grace period prevents a stale pre-restart heartbeat from killing the new process.
 # This supervisor cannot recover if it is itself frozen; an out-of-band check must then restart it.
 #
-# WARNING: this launches daemon.py, which places/cancels testnet orders when .env is present.
-# Do not start this while the cloud trading instance is still running against the same account.
+# WARNING: this launches `python3 -u -m bot.daemon`, which places/cancels orders when .env is present.
+# Do not start this while another trading instance is running against the same account.
 set -u
-ROOT="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+RUNTIME="${PAPER_RUNTIME_DIR:-$ROOT/runtime}"
+mkdir -p "$RUNTIME"
 cd "$ROOT"
-LOG="$ROOT/supervise.log"
-HB="$ROOT/heartbeat"
-HB_LOCAL="${PAPER_HEARTBEAT_LOCAL:-$ROOT/heartbeat.local}"
+LOG="$RUNTIME/supervise.log"
+HB="$RUNTIME/heartbeat"
+HB_LOCAL="${PAPER_HEARTBEAT_LOCAL:-$RUNTIME/heartbeat.local}"
 STALE_SEC="${DAEMON_STALE_SEC:-90}"
 GRACE_SEC="${DAEMON_START_GRACE_SEC:-90}"
 
@@ -46,15 +49,15 @@ write_hb() {
 }
 
 join_background "$$"
-echo "$(date -Iseconds 2>/dev/null || date +%Y-%m-%dT%H:%M:%S%z) supervisor start pid=$$ cwd=$ROOT" >> "$LOG"
+echo "$(date -Iseconds 2>/dev/null || date +%Y-%m-%dT%H:%M:%S%z) supervisor start pid=$$ cwd=$ROOT runtime=$RUNTIME" >> "$LOG"
 
 while true; do
   join_background "$$"
-  echo "$(date -Iseconds 2>/dev/null || date +%Y-%m-%dT%H:%M:%S%z) launching daemon.py" >> "$LOG"
-  python3 -u "$ROOT/daemon.py" >> "$ROOT/daemon.out" 2>&1 &
+  echo "$(date -Iseconds 2>/dev/null || date +%Y-%m-%dT%H:%M:%S%z) launching bot.daemon" >> "$LOG"
+  python3 -u -m bot.daemon >> "$RUNTIME/daemon.out" 2>&1 &
   dpid=$!
   join_background "$dpid"
-  echo "$dpid" > "$ROOT/daemon.pid"
+  echo "$dpid" > "$RUNTIME/daemon.pid"
   write_hb "pid=$dpid launching"
   launch_ts=$(date +%s)
   echo "$(date -Iseconds 2>/dev/null || date +%Y-%m-%dT%H:%M:%S%z) daemon pid=$dpid" >> "$LOG"

@@ -18,11 +18,9 @@ import json
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-import rules as R
-import backtest_data as D
-import backtest_sim as S
+from bot import rules as R
+from backtest import data as D
+from backtest import sim as S
 
 # Closed 1H bars needed before the first trade date so detect_* has a window.
 WARMUP_1H = 48

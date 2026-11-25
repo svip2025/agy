@@ -20,11 +20,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, ROOT)
-# GRO-7: reuse the daemon's ban parsing so both processes agree on "banned until".
-# Only pure helpers and constants are used; observe still sends no keys.
-import engine as E
+from bot import engine as E
+from bot.paths import RUNTIME_DIR, ensure_parent
 
 # Keep these identical to engine.py
 REQ_TIMEOUT = 8
@@ -35,6 +32,7 @@ DEFAULT_BASE = "https://demo-fapi.binance.com"
 SYMBOLS = ("BTCUSDC", "ETHUSDC")
 DEFAULT_INTERVAL = 45  # same as daemon.py main loop sleep
 
+ROOT = RUNTIME_DIR
 LOG = os.path.join(ROOT, "observe.log")
 HEARTBEAT = os.path.join(ROOT, "observe-heartbeat")
 HEARTBEAT_LOCAL = os.environ.get(
@@ -51,7 +49,8 @@ def beat(stage: str) -> None:
     line = f"{now_iso()} pid={os.getpid()} {stage}\n"
     for path in (HEARTBEAT, HEARTBEAT_LOCAL):
         try:
-            with open(path, "w") as f:
+            ensure_parent(path)
+            with open(path, "w", encoding="utf-8") as f:
                 f.write(line)
         except OSError:
             pass
@@ -60,7 +59,8 @@ def beat(stage: str) -> None:
 def log(msg: str) -> None:
     line = f"{now_iso()} {msg}"
     print(line, flush=True)
-    with open(LOG, "a") as f:
+    ensure_parent(LOG)
+    with open(LOG, "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
 
@@ -153,7 +153,8 @@ def set_backoff(until: float, reason: str, persist: bool = True) -> None:
         return  # file already has the later time (e.g. written by daemon)
     tmp = f"{BACKOFF_PATH}.observe-{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp"
     try:
-        with open(tmp, "w") as f:
+        ensure_parent(BACKOFF_PATH)
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"until": BACKOFF["until"], "reason": "observe: " + BACKOFF["reason"]}, f)
         os.replace(tmp, BACKOFF_PATH)
     except OSError:

@@ -11,8 +11,8 @@ import urllib.error
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import engine as E
-import observe as O
+from bot import engine as E
+from bot import observe as O
 
 BAN = "Way too many requests; IP(130.176.187.77) banned until {ms}. Please use the websocket for live updates to avoid bans."
 

@@ -13,10 +13,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-import daemon as d
-import notify as N
-import planner as P
-import rules as R
+from bot import daemon as d
+from bot import notify as N
+from bot import planner as P
+from bot import rules as R
 
 
 class RuleVersionTrailTests(unittest.TestCase):
@@ -153,10 +153,17 @@ class NotifyFingerprintAndScriptsTests(unittest.TestCase):
         int(fp_a, 16)  # valid hex
 
     def test_start_observe_script_has_no_hardcoded_ops_path(self):
-        with open(os.path.join(ROOT, "start_observe.sh"), encoding="utf-8") as f:
+        with open(os.path.join(ROOT, "scripts", "start_observe.sh"), encoding="utf-8") as f:
             txt = f.read()
         self.assertNotIn("/home/ops/paper-watch-local", txt)
-        self.assertIn("$ROOT/supervise_observe.sh", txt)
+        self.assertIn("$SCRIPT_DIR/supervise_observe.sh", txt)
+
+    def test_package_paths_point_to_rules_and_runtime(self):
+        from bot import paths
+        self.assertTrue(os.path.isfile(R.RULES_PATH), R.RULES_PATH)
+        self.assertEqual(os.path.dirname(d.STATE), paths.RUNTIME_DIR)
+        self.assertEqual(os.path.dirname(P.STATE), paths.RUNTIME_DIR)
+        self.assertEqual(os.path.dirname(N.SNAPSHOT_PATH), paths.RUNTIME_DIR)
 
 
 if __name__ == "__main__":

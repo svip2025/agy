@@ -6,8 +6,8 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import rules as R
-import daemon as d
+from bot import rules as R
+from bot import daemon as d
 
 
 BTC_ENTRY = 58902.0

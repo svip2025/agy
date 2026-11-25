@@ -8,9 +8,9 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import engine as e
-import daemon as d
-import notify as N
+from bot import engine as e
+from bot import daemon as d
+from bot import notify as N
 
 
 class EngineResilience(unittest.TestCase):

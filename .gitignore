@@ -1,22 +1,18 @@
 # Secrets & local runtime config
 .env
+config/.env
 webhook.json
+config/webhook.json
 account.json
-state.json
+config/account.json
 
-# Runtime logs, heartbeats, pids, backoff & notify state
+# Runtime state, logs, heartbeats, pids, backoff & notify state
+runtime/*
+!runtime/.gitkeep
 *.log
 *.out
 *.pid
 *.tmp
-heartbeat
-heartbeat.local
-observe-heartbeat
-observe-heartbeat.local
-backoff.json
-backoff.*.json
-notify_snapshot.json
-notify_alerts.jsonl
 
 # Python bytecode
 __pycache__/

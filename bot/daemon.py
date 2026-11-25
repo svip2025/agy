@@ -10,18 +10,18 @@ import sys
 import time
 import traceback
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, ROOT)
-import engine as e
-import rules as R
-import planner
-import structure_guard as G
+from bot import engine as e
+from bot import planner
+from bot import rules as R
+from bot import structure_guard as G
+from bot.paths import PROJECT_ROOT, RUNTIME_DIR, ensure_parent
 
-STATE = os.path.join(ROOT, "state.json")
-LOG = os.path.join(ROOT, "daemon.log")
-PID_FILE = os.path.join(ROOT, "daemon.pid")
-HEARTBEAT = os.path.join(ROOT, "heartbeat")
-HEARTBEAT_LOCAL = os.environ.get("PAPER_HEARTBEAT_LOCAL", os.path.join(ROOT, "heartbeat.local"))
+ROOT = PROJECT_ROOT
+STATE = os.path.join(RUNTIME_DIR, "state.json")
+LOG = os.path.join(RUNTIME_DIR, "daemon.log")
+PID_FILE = os.path.join(RUNTIME_DIR, "daemon.pid")
+HEARTBEAT = os.path.join(RUNTIME_DIR, "heartbeat")
+HEARTBEAT_LOCAL = os.environ.get("PAPER_HEARTBEAT_LOCAL", os.path.join(RUNTIME_DIR, "heartbeat.local"))
 CLIENT_PREFIX = "paper2_"
 
 
@@ -79,7 +79,8 @@ def beat(stage: str):
     line = f"{dt.datetime.now().isoformat(timespec='seconds')} pid={os.getpid()} {stage}\n"
     for path in (HEARTBEAT, HEARTBEAT_LOCAL):
         try:
-            with open(path, "w") as f:
+            ensure_parent(path)
+            with open(path, "w", encoding="utf-8") as f:
                 f.write(line)
         except OSError:
             pass
@@ -87,7 +88,8 @@ def beat(stage: str):
 
 def log(m: str):
     line = f"{dt.datetime.now().isoformat(timespec='seconds')} {m}"
-    with open(LOG, "a") as f:
+    ensure_parent(LOG)
+    with open(LOG, "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
 
@@ -97,6 +99,7 @@ def load():
 
 
 def save(s):
+    ensure_parent(STATE)
     tmp = f"{STATE}.{os.getpid()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
@@ -1029,14 +1032,15 @@ def _loop_once_inner():
     _log_rate_stats()
     beat("cycle_ok" + ("" if planner_ok else "_stale_plans"))
     try:
-        import notify as N
+        from bot import notify as N
         N.after_cycle(s)
     except Exception as ex:
         log(f"notify failed: {ex!r}")
 
 
 def main():
-    with open(PID_FILE, "w") as f:
+    ensure_parent(PID_FILE)
+    with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
     log(f"START pid={os.getpid()} rules={R.VERSION} base={e.BASE} backoff_file={os.path.basename(e.BACKOFF_PATH)} "
         f"weight_limit={e.WEIGHT_LIMIT_1M} soft={e.WEIGHT_SOFT_1M} backoff_left={int(e.backoff_remaining())}s")

@@ -1,6 +1,6 @@
 # 回测模块（RULES_v2026-11-21.2）
 
-本地 `/home/debian/bot/agy` 上的现行规则回测。策略逻辑直接复用 `rules.py`、`structure_guard.py`（入场、仓位、止损止盈、分档上移、结构作废），**不**改写一套平行公式。不导入 `daemon.py` / `engine.py`，不会下单，也不会启动交易进程。
+本地 `/home/debian/bot/agy` 上的现行规则回测。策略逻辑直接复用 `bot/rules.py`、`bot/structure_guard.py`（入场、仓位、止损止盈、分档上移、结构作废），**不**改写一套平行公式。不导入 `bot/daemon.py` / `bot/engine.py`，不会下单，也不会启动交易进程。
 
 行情只用官方公开接口 `https://fapi.binance.com` 的历史 K 线（不要用 demo-fapi，其低点可能异常）。不需要 API 密钥。
 
@@ -15,15 +15,15 @@ cd /home/debian/bot/agy
 python3 tests/test_backtest.py
 
 # 第一次历史回测：下载并缓存 K 线，然后回放
-python3 backtest.py --start 2026-10-01 --end 2026-11-25
+python3 -m backtest --start 2026-10-01 --end 2026-11-25
 
 # 指定标的（可重复或逗号分隔）。省略 -t 时仍默认 BTCUSDC+ETHUSDC
-python3 backtest.py --start 2026-10-01 --end 2026-11-25 -t NVDAUSDT
-python3 backtest.py --start 2026-10-01 --end 2026-11-25 -t NVDAUSDT --compress-width 0.90
-python3 backtest.py --start 2026-10-01 --end 2026-11-25 -t BTCUSDC -t ETHUSDC
+python3 -m backtest --start 2026-10-01 --end 2026-11-25 -t NVDAUSDT
+python3 -m backtest --start 2026-10-01 --end 2026-11-25 -t NVDAUSDT --compress-width 0.90
+python3 -m backtest --start 2026-10-01 --end 2026-11-25 -t BTCUSDC -t ETHUSDC
 
 # 常用参数
-python3 backtest.py \
+python3 -m backtest \
   --symbols BTCUSDC,ETHUSDC \
   --start 2026-01-01 --end 2026-11-25 \
   --starting-equity 5000 \
@@ -43,7 +43,7 @@ python3 backtest.py \
 
 `-t` / `--symbol` 与 `--symbols` 作用相同，可重复、也可用逗号分隔。两个都不写时，默认仍是 `BTCUSDC,ETHUSDC`（现行实盘范围）。例如：
 
-    python3 backtest.py --start 2026-10-01 --end 2026-11-25 -t NVDAUSDT --compress-width 0.90
+    python3 -m backtest --start 2026-10-01 --end 2026-11-25 -t NVDAUSDT --compress-width 0.90
 
 任意在官方 `https://fapi.binance.com/fapi/v1/exchangeInfo` 里处于 TRADING 的 USDⓈ-M 合约都可以拉 K 线和资金费。过滤条件（tick、数量步长、最小名义）按交易所信息缓存到 `backtest_data/filters/`，**不会**把 BTC/ETH 的 tick 表套到别的标的上。
 
@@ -87,5 +87,5 @@ BTCUSDC / ETHUSDC 的压缩盒宽仍用规则里的 **0.90% / 1.30%**，`--compr
 
 ## 和实盘代码的关系
 
-- 改规则请改 `rules.py` / `structure_guard.py`（及规则文档），回测会跟着用。不要在 `backtest_sim.py` 里另写一套止损公式。
+- 改规则请改 `bot/rules.py` / `bot/structure_guard.py`（及 `docs/rules/` 下规则文档），回测会跟着用。不要在 `backtest/sim.py` 里另写一套止损公式。
 - 本模块不修改 daemon 默认入口、规则数字、或 notify/webhook 行为。

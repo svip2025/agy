@@ -8,10 +8,10 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import rules as R
-import structure_guard as G
-import backtest_sim as S
-import backtest_data as D
+from bot import rules as R
+from bot import structure_guard as G
+from backtest import sim as S
+from backtest import data as D
 
 # A fixed UTC grid so shanghai_day is deterministic.
 # 2026-11-01 00:00 UTC = 2026-11-01 08:00 Asia/Shanghai.
@@ -410,7 +410,7 @@ class CacheHelpersNoNetwork(unittest.TestCase):
 
 class SymbolFlagAndForeignSpecs(unittest.TestCase):
     def test_resolve_symbols_default_and_dash_t(self):
-        import backtest as B
+        from backtest import cli as B
         self.assertEqual(B.resolve_symbols(None, None), ("BTCUSDC", "ETHUSDC"))
         self.assertEqual(B.resolve_symbols(["NVDAUSDT"], None), ("NVDAUSDT",))
         self.assertEqual(B.resolve_symbols(["nvdaUSDT", "BTCUSDC"], None), ("NVDAUSDT", "BTCUSDC"))
@@ -420,7 +420,7 @@ class SymbolFlagAndForeignSpecs(unittest.TestCase):
         self.assertEqual(B.resolve_symbols(["BTCUSDC", "BTCUSDC"], None), ("BTCUSDC",))
 
     def test_parser_dash_t_and_default(self):
-        import backtest as B
+        from backtest import cli as B
         p = B.build_parser()
         a = p.parse_args(["--start", "2026-10-01", "--end", "2026-11-25"])
         self.assertIsNone(a.t_symbols)

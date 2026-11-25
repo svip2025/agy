@@ -2,7 +2,7 @@
 """Unit tests RULES_v2026-11-21.2 — synthetic candles, no exchange writes."""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import rules as R
+from bot import rules as R
 
 def mk(n, start=100.0, step=0.0, w=0.2, vol=10.0):
     closed = []

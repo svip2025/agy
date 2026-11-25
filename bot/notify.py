@@ -16,10 +16,12 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-WEBHOOK_PATH = os.path.join(ROOT, "webhook.json")
-SNAPSHOT_PATH = os.path.join(ROOT, "notify_snapshot.json")
-ALERTS_PATH = os.path.join(ROOT, "notify_alerts.jsonl")
+from bot.paths import RUNTIME_DIR, ensure_parent, resolve_config_file
+
+ROOT = RUNTIME_DIR
+WEBHOOK_PATH = resolve_config_file("webhook.json")
+SNAPSHOT_PATH = os.path.join(RUNTIME_DIR, "notify_snapshot.json")
+ALERTS_PATH = os.path.join(RUNTIME_DIR, "notify_alerts.jsonl")
 RETRY_SEC = 60
 WEBHOOK_TIMEOUT = 8
 
@@ -29,6 +31,7 @@ def log(msg: str) -> None:
     line = f"{dt.datetime.now().isoformat(timespec='seconds')} notify {msg}"
     log_path = os.path.join(ROOT, "daemon.log")
     try:
+        ensure_parent(log_path)
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except OSError:
@@ -56,6 +59,7 @@ def _load_json(path: str, default):
 
 
 def _atomic_write(path: str, data) -> None:
+    ensure_parent(path)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1, ensure_ascii=False)
@@ -229,7 +233,7 @@ def event_fingerprint(events: list[dict]) -> str:
 
 def fetch_algo_statuses(algos: list[dict]) -> dict[str, dict]:
     """Read-only lookup of algos that left the open list. Never places or cancels."""
-    import engine as e  # local import so unit tests need no exchange module
+    from bot import engine as e  # local import so unit tests need no exchange module
     out: dict[str, dict] = {}
     for a in algos:
         aid = (a or {}).get("algoId")
@@ -282,8 +286,8 @@ def need_trade_fetch(prev: dict | None, cur: dict, now_ts: float | None = None) 
 
 
 def fetch_new_trades(prev: dict) -> tuple[list[dict], list[str]]:
-    import engine as e
-    import rules as R
+    from bot import engine as e
+    from bot import rules as R
     prev_ids = [str(x) for x in (prev or {}).get("trade_ids") or []]
     known = set(prev_ids)
     # Look back a bit more than one cycle so a brief outage does not miss fills.
@@ -371,6 +375,7 @@ def append_alerts(events: list[dict], webhook_ok: bool) -> None:
         "webhook_ok": webhook_ok,
     }
     try:
+        ensure_parent(ALERTS_PATH)
         with open(ALERTS_PATH, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
     except OSError as ex:

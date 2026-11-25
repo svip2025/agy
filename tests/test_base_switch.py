@@ -13,8 +13,8 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
-import engine as E
-import observe as O
+from bot import engine as E
+from bot import observe as O
 
 
 class BackoffPathPerHost(unittest.TestCase):
@@ -80,19 +80,34 @@ class EngineConfigFromDotenv(unittest.TestCase):
 
     def _load(self, env_text, environ=None):
         tmp = tempfile.mkdtemp()
-        for f in ("engine.py", "rules.py"):
-            shutil.copy(os.path.join(ROOT, f), tmp)
-        for f in os.listdir(ROOT):
+        bot_dir = os.path.join(tmp, "bot")
+        cfg_dir = os.path.join(tmp, "config")
+        rules_dir = os.path.join(tmp, "docs", "rules")
+        os.makedirs(bot_dir, exist_ok=True)
+        os.makedirs(cfg_dir, exist_ok=True)
+        os.makedirs(rules_dir, exist_ok=True)
+        os.makedirs(os.path.join(tmp, "runtime"), exist_ok=True)
+        for f in ("__init__.py", "paths.py", "engine.py", "rules.py"):
+            shutil.copy(os.path.join(ROOT, "bot", f), bot_dir)
+        src_rules = os.path.join(ROOT, "docs", "rules")
+        for f in os.listdir(src_rules):
             if f.startswith("RULES_") and f.endswith(".md"):
-                shutil.copy(os.path.join(ROOT, f), tmp)
-        with open(os.path.join(tmp, ".env"), "w") as f:
+                shutil.copy(os.path.join(src_rules, f), rules_dir)
+        with open(os.path.join(cfg_dir, ".env"), "w", encoding="utf-8") as f:
             f.write(env_text)
-        spec = importlib.util.spec_from_file_location("engine_cfgtest", os.path.join(tmp, "engine.py"))
-        mod = importlib.util.module_from_spec(spec)
         clean = {k: v for k, v in os.environ.items() if not k.startswith("PAPER_") and k not in ("BASE",)}
         clean.update(environ or {})
-        with mock.patch.dict(os.environ, clean, clear=True):
-            spec.loader.exec_module(mod)
+        saved_mods = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "bot" or k.startswith("bot.")}
+        sys.path.insert(0, tmp)
+        try:
+            with mock.patch.dict(os.environ, clean, clear=True):
+                mod = importlib.import_module("bot.engine")
+        finally:
+            sys.path.remove(tmp)
+            for k in list(sys.modules):
+                if k == "bot" or k.startswith("bot."):
+                    sys.modules.pop(k, None)
+            sys.modules.update(saved_mods)
         return mod, tmp
 
     def test_demo_base_and_weights_from_dotenv(self):
@@ -101,13 +116,13 @@ class EngineConfigFromDotenv(unittest.TestCase):
         self.assertEqual(m.BASE, "https://demo-fapi.binance.com")
         self.assertEqual(m.WEIGHT_LIMIT_1M, 6000)
         self.assertEqual(m.WEIGHT_SOFT_1M, 4500)
-        self.assertEqual(m.BACKOFF_PATH, os.path.join(tmp, "backoff.demo-fapi.binance.com.json"))
+        self.assertEqual(m.BACKOFF_PATH, os.path.join(tmp, "runtime", "backoff.demo-fapi.binance.com.json"))
 
     def test_testnet_ban_file_not_loaded_on_demo(self):
         tmp_env = "BASE=https://demo-fapi.binance.com\nBINANCE_API_KEY=k\nBINANCE_API_SECRET=s\n"
         m, tmp = self._load(tmp_env)
         # Simulate the live situation: testnet ban recorded in backoff.json.
-        with open(os.path.join(tmp, "backoff.json"), "w") as f:
+        with open(os.path.join(tmp, "runtime", "backoff.json"), "w", encoding="utf-8") as f:
             json.dump({"until": time.time() + 1800, "reason": "testnet 418"}, f)
         m._reset_for_tests()
         m._load_backoff()
