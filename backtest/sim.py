@@ -396,13 +396,26 @@ class Simulator:
         return self.wallet + u
 
     def set_funding(self, funding_by_symbol: dict[str, list] | None):
-        self._funding_index = {s: list(rows or []) for s, rows in (funding_by_symbol or {}).items()}
+        # Index funding rows by snapped hour open_ms (Binance fundingTime often has 1-20ms jitter).
+        idx: dict[str, dict[int, list[dict]]] = {}
+        for s, rows in (funding_by_symbol or {}).items():
+            by_hour: dict[int, list[dict]] = {}
+            for row in rows or []:
+                try:
+                    ft = int(row["fundingTime"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                snapped = round(ft / 3_600_000) * 3_600_000
+                key_ms = snapped if abs(ft - snapped) <= 60_000 else ft
+                by_hour.setdefault(key_ms, []).append(row)
+            idx[s] = by_hour
+        self._funding_index = idx
 
     def _apply_funding(self, sym: str, at_ms: int, mark_fallback: float):
         if not self.cfg.use_funding or sym not in self.positions:
             return
         pos = self.positions[sym]
-        for row in self._funding_index.get(sym) or []:
+        for row in (self._funding_index.get(sym) or {}).get(at_ms) or []:
             try:
                 ft = int(row["fundingTime"])
                 rate = float(row["fundingRate"])
@@ -410,8 +423,6 @@ class Simulator:
                 continue
             key = (sym, ft)
             if key in self._funding_used:
-                continue
-            if ft != at_ms:
                 continue
             mark = row.get("markPrice")
             try:
@@ -914,9 +925,17 @@ def _run_backtest_inner(
             times.setdefault(b["t"], {})[sym] = b
     opens = sorted(times)
 
-    # Closed-history prefixes: we keep raw rows and slice by closeTime each step.
-    raw1 = {s: list(klines_1h.get(s) or []) for s in cfg.symbols}
-    raw4 = {s: list(k4.get(s) or []) for s in cfg.symbols}
+    # Pre-sort raw rows by closeTime and advance pointers in O(N), keeping the same
+    # trailing window as live planner.py (80 x 1H, 40 x 4H) so long runs stay fast.
+    def _close_t(r):
+        return int(r[6]) if len(r) > 6 else int(r[0])
+
+    raw1 = {s: sorted(klines_1h.get(s) or [], key=_close_t) for s in cfg.symbols}
+    raw4 = {s: sorted(k4.get(s) or [], key=_close_t) for s in cfg.symbols}
+    ct1 = {s: [_close_t(r) for r in raw1[s]] for s in cfg.symbols}
+    ct4 = {s: [_close_t(r) for r in raw4[s]] for s in cfg.symbols}
+    ptr1 = {s: 0 for s in cfg.symbols}
+    ptr4 = {s: 0 for s in cfg.symbols}
 
     for open_ms in opens:
         bars = times[open_ms]
@@ -929,8 +948,19 @@ def _run_backtest_inner(
             if sym not in bars:
                 continue
             bar = bars[sym]
-            k1_closed = closed_rows_asof(raw1.get(sym) or [], bar["close_t"])
-            k4_closed = closed_rows_asof(raw4.get(sym) or [], bar["close_t"])
+            bc = bar["close_t"]
+            p1, c1_list = ptr1[sym], ct1[sym]
+            n1 = len(c1_list)
+            while p1 < n1 and c1_list[p1] <= bc:
+                p1 += 1
+            ptr1[sym] = p1
+            p4, c4_list = ptr4[sym], ct4[sym]
+            n4 = len(c4_list)
+            while p4 < n4 and c4_list[p4] <= bc:
+                p4 += 1
+            ptr4[sym] = p4
+            k1_closed = raw1[sym][max(0, p1 - 80) : p1]
+            k4_closed = raw4[sym][max(0, p4 - 40) : p4]
             sim.step_bar(sym, bar, k1_closed, k4_closed, trade_ok)
             marks[sym] = bar["c"]
         if trade_ok:

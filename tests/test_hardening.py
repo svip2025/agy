@@ -165,6 +165,21 @@ class NotifyFingerprintAndScriptsTests(unittest.TestCase):
         self.assertEqual(os.path.dirname(P.STATE), paths.RUNTIME_DIR)
         self.assertEqual(os.path.dirname(N.SNAPSHOT_PATH), paths.RUNTIME_DIR)
 
+    def test_backtest_funding_matches_millisecond_jitter(self):
+        from backtest import sim as S
+        cfg = S.BacktestConfig(symbols=("BTCUSDC",), use_funding=True)
+        sim = S.Simulator(cfg)
+        hour_ms = 1767196800000
+        sim.positions["BTCUSDC"] = S.Position(
+            symbol="BTCUSDC", side="short", kind="pullback_fail", entry=90000.0,
+            qty=0.1, leverage=10, sl=94500.0, initial_sl=94500.0, tp=81000.0,
+            opened_ms=hour_ms - 3600_000, plan_id="p1",
+        )
+        # Real Binance fundingTime often lands +1..+16ms past the hour.
+        sim.set_funding({"BTCUSDC": [{"fundingTime": hour_ms + 15, "fundingRate": "0.0001", "markPrice": "90000"}]})
+        sim._apply_funding("BTCUSDC", hour_ms, 90000.0)
+        self.assertAlmostEqual(sim.funding_paid, 0.9, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()
