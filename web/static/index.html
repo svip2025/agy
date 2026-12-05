@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AGY Quant Monitor — 只读监控与回测面板</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Navigation Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">A</div>
+        <div class="brand-text">
+          <div class="brand-title">AGY Monitor</div>
+          <div class="brand-sub">E0+B4 &amp; 21.2 Console</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" aria-label="主导航">
+        <button class="nav-item active" data-view="overview">
+          <span class="nav-icon">◈</span>
+          <span class="nav-label">总览与状态</span>
+          <span class="nav-badge" id="nav-badge-overall">IDLE</span>
+        </button>
+        <button class="nav-item" data-view="live">
+          <span class="nav-icon">⚡</span>
+          <span class="nav-label">实盘与双账本</span>
+          <span class="nav-badge muted" id="nav-badge-pos">0</span>
+        </button>
+        <button class="nav-item" data-view="logs">
+          <span class="nav-icon">▤</span>
+          <span class="nav-label">实时日志流</span>
+          <span class="nav-badge muted" id="nav-badge-logs">0</span>
+        </button>
+        <button class="nav-item" data-view="backtests">
+          <span class="nav-icon">◰</span>
+          <span class="nav-label">回测分析对比</span>
+          <span class="nav-badge muted" id="nav-badge-runs">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="ro-pill">
+          <span class="dot dot-cyan"></span>
+          <span>严格只读模式</span>
+        </div>
+        <div class="meta-line">
+          <span>轮询</span>
+          <button class="text-btn" id="btn-toggle-poll" title="切换自动轮询">自动 5s</button>
+        </div>
+        <div class="meta-line">
+          <span>最近同步</span>
+          <span class="mono" id="last-sync-time">--:--:--</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="page-title">系统总览与健康状态</h1>
+          <span class="subtitle" id="page-subtitle">监控进程心跳、限频退避、双账本资金与回撤刹车状态</span>
+        </div>
+        <div class="topbar-right">
+          <div class="status-chip" id="top-overall-chip">
+            <span class="dot" id="top-overall-dot"></span>
+            <span id="top-overall-text">连接中…</span>
+          </div>
+          <button class="btn btn-ghost" id="btn-refresh">↻ 立即刷新</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- VIEW 1: OVERVIEW -->
+        <section class="view active" id="view-overview">
+          <!-- Process Health Row -->
+          <div class="grid grid-3" id="overview-process-grid"></div>
+
+          <!-- TwoBook Equity Summary (or Empty Hint) -->
+          <div class="panel" id="overview-equity-panel">
+            <div class="panel-header">
+              <div>
+                <h2>双账本资金与回撤刹车（E0 + B4）</h2>
+                <span class="panel-sub" id="ov-tb-sub">等待 runtime/twobook_state.json</span>
+              </div>
+              <div class="panel-actions" id="ov-tb-badges"></div>
+            </div>
+            <div class="panel-body" id="ov-tb-body"></div>
+          </div>
+
+          <!-- Backoff, Notify & Config Overview -->
+          <div class="grid grid-2">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>限频退避（Backoff）与 Webhook 告警</h2>
+                  <span class="panel-sub">实时检测 418/429 冷却与变动通知重试队列</span>
+                </div>
+              </div>
+              <div class="panel-body" id="ov-alerts-body"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>安全配置概览与工作区资产</h2>
+                  <span class="panel-sub">脱敏只读：绝不读取或展示 API Key / Secret / Webhook URL</span>
+                </div>
+              </div>
+              <div class="panel-body" id="ov-config-body"></div>
+            </div>
+          </div>
+
+          <!-- Recent Backtests Quick Strip -->
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>最近回测结果速览</h2>
+                <span class="panel-sub">来自 backtest_data/runs/，点击可进入详细分析</span>
+              </div>
+              <button class="btn btn-ghost btn-sm" id="btn-goto-backtests">查看全部回测 →</button>
+            </div>
+            <div class="panel-body table-wrap" id="ov-runs-body"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: LIVE BOOKS & POSITIONS -->
+        <section class="view" id="view-live">
+          <div class="subtabs">
+            <button class="subtab active" data-live-tab="twobook">E0 + B4 双账本</button>
+            <button class="subtab" data-live-tab="legacy">RULES_v2026-11-21.2 单账本</button>
+          </div>
+
+          <div id="live-twobook-pane">
+            <div class="chip-group" id="live-instance-switcher" style="margin-bottom:12px;display:none;"></div>
+            <div class="grid grid-2" id="live-books-cards"></div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>当前持仓（E0 &amp; B4）</h2>
+                  <span class="panel-sub">含实时 Mark、未实现盈亏、R 倍数与追踪止损阶段</span>
+                </div>
+                <div class="panel-actions" id="live-marks-bar"></div>
+              </div>
+              <div class="panel-body table-wrap" id="live-positions-table"></div>
+            </div>
+
+            <div class="grid grid-2">
+              <div class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>E0 待触发挂单（Pending OCO）</h2>
+                    <span class="panel-sub">压缩突破触发单与创建/过期时间</span>
+                  </div>
+                </div>
+                <div class="panel-body table-wrap" id="live-pending-table"></div>
+              </div>
+
+              <div class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>B4 冷却期（Cooldowns）与 K 线进度</h2>
+                    <span class="panel-sub">6×4H 冷却窗口与最新收盘处理时间</span>
+                  </div>
+                </div>
+                <div class="panel-body" id="live-cooldowns-box"></div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>实时成交记录（twobook_trades.jsonl）</h2>
+                  <span class="panel-sub">最近 300 笔平仓流水</span>
+                </div>
+                <div class="filter-bar">
+                  <select class="select" id="live-trade-book-filter">
+                    <option value="all">全部账本</option>
+                    <option value="E0">E0</option>
+                    <option value="B4">B4</option>
+                  </select>
+                  <input class="input" id="live-trade-search" placeholder="筛选标的 / 原因…" />
+                </div>
+              </div>
+              <div class="panel-body table-wrap" id="live-trades-table"></div>
+            </div>
+          </div>
+
+          <div id="live-legacy-pane" style="display:none;">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>21.2 策略模拟盘状态（runtime/state.json）</h2>
+                  <span class="panel-sub">兼容查看旧版守护进程仓位、条件单、计划与失效结构</span>
+                </div>
+              </div>
+              <div class="panel-body" id="live-legacy-body"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: LOGS -->
+        <section class="view" id="view-logs">
+          <div class="panel logs-panel">
+            <div class="panel-header logs-toolbar">
+              <div class="toolbar-group">
+                <select class="select" id="log-file-select">
+                  <option value="">无可用日志文件</option>
+                </select>
+                <div class="chip-group" id="log-level-chips">
+                  <button class="chip active" data-level="all">全部</button>
+                  <button class="chip" data-level="error">Error</button>
+                  <button class="chip" data-level="warn">Warn</button>
+                  <button class="chip" data-level="trade">Trade</button>
+                  <button class="chip" data-level="system">System</button>
+                </div>
+              </div>
+              <div class="toolbar-group">
+                <input class="input" id="log-search" placeholder="搜索关键词或正则…" />
+                <label class="checkbox-label">
+                  <input type="checkbox" id="log-regex" />
+                  <span>正则</span>
+                </label>
+                <select class="select" id="log-lines-select">
+                  <option value="200">200 行</option>
+                  <option value="500" selected>500 行</option>
+                  <option value="1000">1000 行</option>
+                </select>
+                <button class="btn btn-primary btn-sm" id="btn-log-stream">● 实时追踪</button>
+                <button class="btn btn-ghost btn-sm" id="btn-log-autoscroll">自动滚动: 开</button>
+              </div>
+            </div>
+            <div class="log-meta-bar" id="log-meta-bar">
+              <span>选择日志文件以查看或开启 SSE 实时流</span>
+            </div>
+            <div class="log-viewport mono" id="log-viewport"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: BACKTESTS -->
+        <section class="view" id="view-backtests">
+          <div class="bt-layout">
+            <!-- Left Runs List -->
+            <div class="panel bt-sidebar">
+              <div class="panel-header">
+                <div>
+                  <h2>回测列表</h2>
+                  <span class="panel-sub" id="bt-count-sub">共 0 组</span>
+                </div>
+                <button class="btn btn-ghost btn-sm" id="btn-bt-clear-cmp" style="display:none;">清除对比</button>
+              </div>
+              <div class="bt-controls">
+                <input class="input full-w" id="bt-search" placeholder="搜索 run 名称 / 标的…" />
+                <div class="bt-filter-row">
+                  <div class="chip-group" id="bt-kind-chips">
+                    <button class="chip active" data-kind="all">全部</button>
+                    <button class="chip" data-kind="twobook">E0+B4</button>
+                    <button class="chip" data-kind="single">21.2</button>
+                  </div>
+                  <select class="select select-sm" id="bt-sort">
+                    <option value="mtime">按时间</option>
+                    <option value="return_pct">按收益率</option>
+                    <option value="profit_factor">按盈亏比 PF</option>
+                    <option value="max_drawdown_pct">按最小回撤</option>
+                    <option value="trades">按交易数</option>
+                  </select>
+                </div>
+              </div>
+              <div class="bt-run-list" id="bt-run-list"></div>
+            </div>
+
+            <!-- Right Detail & Charts -->
+            <div class="bt-main">
+              <!-- Comparison Banner if > 1 selected -->
+              <div class="panel cmp-panel" id="bt-cmp-panel" style="display:none;">
+                <div class="panel-header">
+                  <div>
+                    <h2>多组回测同图对比（归一化收益率 %）</h2>
+                    <span class="panel-sub">已勾选 <span id="bt-cmp-count">0</span> 组，自动按初始资金归一化以便跨方案对比</span>
+                  </div>
+                  <div class="panel-actions" id="bt-cmp-legend"></div>
+                </div>
+                <div class="panel-body">
+                  <div class="chart-box chart-lg">
+                    <canvas id="canvas-cmp-equity"></canvas>
+                  </div>
+                  <div class="table-wrap mt-12" id="bt-cmp-table"></div>
+                </div>
+              </div>
+
+              <!-- Selected Run Detail -->
+              <div class="panel" id="bt-detail-header-panel">
+                <div class="panel-header">
+                  <div>
+                    <h2 id="bt-detail-title">请选择左侧回测记录</h2>
+                    <span class="panel-sub" id="bt-detail-meta"></span>
+                  </div>
+                  <div class="panel-actions">
+                    <div class="chip-group" id="bt-book-switcher" style="display:none;">
+                      <button class="chip active" data-book="combined">合并 Combined</button>
+                      <button class="chip" data-book="e0">Book A · E0</button>
+                      <button class="chip" data-book="b4">Book B · B4</button>
+                    </div>
+                    <div class="chip-group" id="bt-metric-mode">
+                      <button class="chip active" data-mode="equity">净值曲线</button>
+                      <button class="chip" data-mode="ret_pct">收益率 %</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="panel-body">
+                  <div class="kpi-grid" id="bt-kpi-grid"></div>
+                  <div class="chart-stack">
+                    <div class="chart-header-row">
+                      <span class="chart-title">权益曲线（Equity vs Wallet）</span>
+                      <span class="chart-hint mono" id="bt-eq-hover-info">移动鼠标查看明细</span>
+                    </div>
+                    <div class="chart-box chart-md">
+                      <canvas id="canvas-bt-equity"></canvas>
+                    </div>
+                    <div class="chart-header-row mt-8">
+                      <span class="chart-title">水下回撤（Underwater Drawdown %）</span>
+                      <span class="chart-hint mono" id="bt-dd-hover-info"></span>
+                    </div>
+                    <div class="chart-box chart-sm">
+                      <canvas id="canvas-bt-dd"></canvas>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Breakdowns (By Symbol / By Exit / Pair Metrics) -->
+              <div class="grid grid-2" id="bt-breakdowns-grid"></div>
+
+              <!-- Trades Table + K-Line Replay Trigger -->
+              <div class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>成交明细（点击任意一笔查看本地 K 线复盘）</h2>
+                    <span class="panel-sub" id="bt-trades-sub"></span>
+                  </div>
+                  <div class="filter-bar">
+                    <select class="select select-sm" id="bt-trade-book-filter">
+                      <option value="all">全部账本</option>
+                      <option value="E0">E0</option>
+                      <option value="B4">B4</option>
+                    </select>
+                    <select class="select select-sm" id="bt-trade-pnl-filter">
+                      <option value="all">全部盈亏</option>
+                      <option value="win">仅盈利</option>
+                      <option value="loss">仅亏损</option>
+                    </select>
+                    <input class="input input-sm" id="bt-trade-search" placeholder="筛选标的/方向/退出…" />
+                  </div>
+                </div>
+                <div class="panel-body table-wrap" id="bt-trades-table"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- K-Line Trade Replay Modal -->
+  <div class="modal-backdrop" id="kline-modal" style="display:none;">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3 id="kline-modal-title">K 线交易复盘</h3>
+          <span class="panel-sub mono" id="kline-modal-sub"></span>
+        </div>
+        <div class="modal-controls">
+          <div class="chip-group" id="kline-interval-chips">
+            <button class="chip active" data-interval="1h">1H</button>
+            <button class="chip" data-interval="4h">4H</button>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="btn-close-kline">✕ 关闭</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="kline-trade-strip" id="kline-trade-strip"></div>
+        <div class="chart-header-row mt-8">
+          <span class="chart-title">本地缓存 K 线与进出场标注</span>
+          <span class="chart-hint mono" id="kline-hover-info">悬停 K 线查看 OHLCV</span>
+        </div>
+        <div class="chart-box chart-xl">
+          <canvas id="canvas-kline"></canvas>
+        </div>
+        <div class="kline-legend">
+          <span><i class="swatch sw-entry"></i>入场价</span>
+          <span><i class="swatch sw-sl"></i>初始止损 SL</span>
+          <span><i class="swatch sw-final-sl"></i>最终止损</span>
+          <span><i class="swatch sw-exit"></i>出场价</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/charts.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

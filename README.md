@@ -9,6 +9,7 @@
 ```text
 agy/
 ├── bot/            # 实盘与策略核心（rules, structure_guard, engine, planner, daemon, notify, observe, paths）
+├── web/            # 只读 Web 监控与回测分析面板（python3 -m web；纯标准库 + 零构建原生前端）
 ├── backtest/       # 本地回测引擎（cli, data, sim；支持 python3 -m backtest）
 ├── scripts/        # 运维启动与看门狗脚本（start_*.sh, supervise*.sh）
 ├── config/         # 配置模板（.env.example, state.example.json, webhook.json.example）
@@ -32,6 +33,18 @@ python3 -m bot.observe
 ```
 
 可选：`--interval 45`、`--base https://demo-fapi.binance.com`（可用环境变量 `OBSERVE_BASE` 覆盖，不受交易 `BASE` 影响）。日志与心跳输出在 `runtime/observe.log`、`runtime/observe-heartbeat`。
+
+## 只读 Web 监控与回测面板
+
+严格只读（禁用一切写接口、不读取密钥、不调用交易所 API），默认监听本地回环 `127.0.0.1:8765`：
+
+```bash
+python3 -m web
+# 或指定端口 / 使用脚本启动
+./scripts/start_web.sh --port 8765
+```
+
+面板覆盖：系统进程心跳与退避告警总览、E0+B4 双账本多实例对照（如方案 7 Bybit Demo vs 方案 5 纯纸面）与 21.2 实盘状态、SSE 实时日志流检索、以及 `backtest_data/runs/` 多方案对比与 K 线交易复盘。
 
 ## 单元测试
 
