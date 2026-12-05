@@ -14,6 +14,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 from bot import daemon as d
+from bot import engine as E
 from bot import notify as N
 from bot import planner as P
 from bot import rules as R
@@ -52,13 +53,13 @@ class AtomicStateIOTests(unittest.TestCase):
             with mock.patch.object(d, "STATE", path):
                 d.save({"equity": 5000.0, "protections": {"BTCUSDC": {"active": {"sl": 61000}}}})
                 self.assertEqual(d.load()["equity"], 5000.0)
-                self.assertEqual(os.listdir(td), ["state.json"])
+                self.assertEqual(sorted(os.listdir(td)), ["state.json", "state.json.bak"])
 
                 # Serialization failure must not corrupt existing state.json or leave .tmp behind.
                 with self.assertRaises(TypeError):
                     d.save({"bad": object()})
                 self.assertEqual(d.load()["equity"], 5000.0)
-                self.assertEqual(os.listdir(td), ["state.json"])
+                self.assertEqual(sorted(os.listdir(td)), ["state.json", "state.json.bak"])
 
     def test_planner_write_state_merge_is_atomic(self):
         with tempfile.TemporaryDirectory() as td:
@@ -79,7 +80,24 @@ class AtomicStateIOTests(unittest.TestCase):
                 merged = P.write_state_merge(res)
             self.assertEqual(merged["protections"]["ETHUSDC"]["active"]["sl"], 1700.0)
             self.assertEqual(merged["equity"], 5123.45)
-            self.assertEqual(os.listdir(td), ["state.json"])
+            self.assertEqual(sorted(os.listdir(td)), ["state.json", "state.json.bak"])
+
+    def test_engine_market_passes_optional_client_order_id_capped_at_36(self):
+        sent = []
+
+        def fake_req(path, params=None, signed=True, method="GET"):
+            sent.append((path, dict(params or {}), method))
+            return {"orderId": 1}
+
+        with mock.patch.object(E, "_req", side_effect=fake_req):
+            E.market("BTCUSDC", "BUY", 0.123, reduce=False)
+            E.market("BTCUSDC", "SELL", 0.123, reduce=True, client_order_id="b4_BTCUSDC_short_1795795200000_extra_chars")
+        self.assertEqual(len(sent), 2)
+        self.assertNotIn("newClientOrderId", sent[0][1])
+        self.assertEqual(sent[1][1]["reduceOnly"], "true")
+        cid = sent[1][1]["newClientOrderId"]
+        self.assertEqual(len(cid), 36)
+        self.assertTrue(cid.startswith("b4_BTCUSDC_short_"))
 
 
 class PlanExpiryPreservationTests(unittest.TestCase):

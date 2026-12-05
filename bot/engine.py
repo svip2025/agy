@@ -339,9 +339,10 @@ def set_leverage(sym,lev):
 def set_margin_isolated(sym):
     return _req("/fapi/v1/marginType",{"symbol":sym,"marginType":"ISOLATED"},method="POST")
 
-def market(sym,side,qty,reduce=False):
+def market(sym,side,qty,reduce=False,client_order_id=None):
     p={"symbol":sym,"side":side,"type":"MARKET","quantity":R.fmt_qty(qty,sym)}
     if reduce: p["reduceOnly"]="true"
+    if client_order_id: p["newClientOrderId"]=str(client_order_id)[:36]
     return _req("/fapi/v1/order",p,method="POST")
 
 def stop_entry(sym,side,stopPrice,qty):

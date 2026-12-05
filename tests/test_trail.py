@@ -291,5 +291,64 @@ class ManageTrails(unittest.TestCase):
         self.assertEqual(s["protections"]["BTCUSDC"]["active"]["sl"], be)
 
 
+class TrailMarkSampleGuard(unittest.TestCase):
+    """GRO-17: _seed_trail_day must call /fapi/v1/markPriceKlines and ignore non-price samples."""
+
+    ENTRY = 58918.0
+    INIT_SL = 61868.4
+    REAL_LOW = 58115.1
+    PREMIUM_LOW = -0.00413236
+
+    def _fresh(self):
+        return R.init_trail("short", self.ENTRY, self.INIT_SL, day="2026-11-25")
+
+    def test_trail_mark_usable_rejects_non_positive_and_extreme_r(self):
+        r = R.r_distance(self.ENTRY, self.INIT_SL)
+        self.assertTrue(R.trail_mark_usable("short", self.ENTRY, self.REAL_LOW, r))
+        self.assertFalse(R.trail_mark_usable("short", self.ENTRY, 0.0, r))
+        self.assertFalse(R.trail_mark_usable("short", self.ENTRY, self.PREMIUM_LOW, r))
+        self.assertFalse(R.trail_mark_usable("short", self.ENTRY, 0.001, r))
+        self.assertFalse(R.trail_mark_usable("short", self.ENTRY, "bad", r))
+
+    def test_update_trail_extremes_ignores_premium_index_values(self):
+        r = R.r_distance(self.ENTRY, self.INIT_SL)
+        t0 = self._fresh()
+        t1 = R.update_trail_extremes(t0, "short", self.ENTRY, self.PREMIUM_LOW, r, day="2026-11-25")
+        self.assertEqual(t1["mfe_px"], self.ENTRY)
+        self.assertFalse(t1["hit_1r"])
+        self.assertFalse(t1["hit_15r"])
+        self.assertIsNone(t1["day_ext"])
+
+    def test_seed_trail_day_calls_mark_price_klines_and_guards_poisoned_data(self):
+        import datetime as dt
+        open_ms = int(dt.datetime(2026, 11, 25, 10, 0, tzinfo=R.SHANGHAI).timestamp() * 1000)
+        mark_bar = [open_ms, "59000", "59000", str(self.REAL_LOW), "58500"]
+        premium_bar = [open_ms, "-0.001", "-0.001", str(self.PREMIUM_LOW), "-0.002"]
+        calls = []
+
+        def fake_req(path, params=None, signed=True, method="GET"):
+            calls.append(path)
+            if path == "/fapi/v1/markPriceKlines":
+                return [mark_bar]
+            raise AssertionError(f"unexpected path {path}")
+
+        r = R.r_distance(self.ENTRY, self.INIT_SL)
+        with mock.patch.object(d.e, "_req", side_effect=fake_req):
+            out = d._seed_trail_day("BTCUSDC", "short", self.ENTRY, r, "2026-11-25", self._fresh())
+        self.assertEqual(calls, ["/fapi/v1/markPriceKlines"])
+        self.assertEqual(out["mfe_px"], self.REAL_LOW)
+        self.assertFalse(out["hit_1r"])
+        self.assertFalse(out["hit_15r"])
+
+        def fake_poisoned(path, params=None, signed=True, method="GET"):
+            return [premium_bar]
+
+        with mock.patch.object(d.e, "_req", side_effect=fake_poisoned):
+            out2 = d._seed_trail_day("BTCUSDC", "short", self.ENTRY, r, "2026-11-25", self._fresh())
+        self.assertEqual(out2["mfe_px"], self.ENTRY)
+        self.assertFalse(out2["hit_1r"])
+        self.assertFalse(out2["hit_15r"])
+
+
 if __name__ == "__main__":
     unittest.main()

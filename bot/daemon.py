@@ -13,6 +13,7 @@ import traceback
 from bot import engine as e
 from bot import planner
 from bot import rules as R
+from bot import statefile
 from bot import structure_guard as G
 from bot.paths import PROJECT_ROOT, RUNTIME_DIR, ensure_parent
 
@@ -94,25 +95,11 @@ def log(m: str):
 
 
 def load():
-    with open(STATE, encoding="utf-8") as f:
-        return json.load(f)
+    return statefile.load_state(STATE, log=log)
 
 
 def save(s):
-    ensure_parent(STATE)
-    tmp = f"{STATE}.{os.getpid()}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(s, f, indent=1, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, STATE)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    statefile.save_state(STATE, s, log=log)
 
 
 def now():
@@ -706,7 +693,7 @@ def _seed_trail_day(sym, side, entry, r_dist, day, trail):
         return trail
     try:
         data = e._req(
-            "/fapi/v1/premiumIndexKlines",
+            "/fapi/v1/markPriceKlines",
             {"symbol": sym, "interval": "5m", "limit": 300},
             signed=False,
         )

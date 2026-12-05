@@ -8,6 +8,7 @@ import time
 
 from bot import engine as e
 from bot import rules as R
+from bot import statefile
 from bot import structure_guard as G
 from bot.paths import RUNTIME_DIR, ensure_parent
 
@@ -161,27 +162,11 @@ def evaluate(positions=None, invalidated=None, prior_plans=None) -> dict:
         "spot": spots,
     }
 
-def _atomic_write_json(path: str, data: dict) -> None:
-    ensure_parent(path)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=1, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
 def write_state_merge(result: dict) -> dict:
-    s = {}
-    if os.path.exists(STATE):
-        with open(STATE, encoding="utf-8") as f:
-            s = json.load(f)
+    if os.path.exists(STATE) or os.path.exists(statefile.bak_path(STATE)):
+        s = statefile.load_state(STATE)
+    else:
+        s = {}
     s["plans"] = result["plans"]
     s["flat_reason"] = result["flat_reason"]
     s["equity"] = result["equity"]
@@ -195,7 +180,7 @@ def write_state_merge(result: dict) -> dict:
     s["slot_usdc"] = R.SLOT_USDC
     s["slots_used"] = result.get("slots_used")
     s["planner_reasons"] = result.get("reason_detail")
-    _atomic_write_json(STATE, s)
+    statefile.save_state(STATE, s)
     return s
 
 if __name__ == "__main__":

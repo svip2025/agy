@@ -29,6 +29,7 @@ FEE_ROUND_TRIP_PCT = 0.0008  # ~bilateral taker 0.04%+0.04%
 TRAIL_T1_R = 1.0
 TRAIL_T2_R = 1.5
 TRAIL_RETRACE_R = 0.3
+TRAIL_MARK_MAX_ABS_R = 5.0  # reject non-price samples (e.g. premium-index klines)
 SHANGHAI = dt.timezone(dt.timedelta(hours=8))
 # Grandfathered opens that must never be trailed (algo ids + fill/protect fingerprint).
 LEGACY_OPENS = (
@@ -579,14 +580,36 @@ def init_trail(side: str, entry: float, initial_sl: float, mark: float | None = 
     return trail
 
 
+def trail_mark_usable(side: str, entry: float, mark, r_dist: float) -> bool:
+    """True when mark looks like a price, not a premium-index or other non-price sample."""
+    try:
+        mark = float(mark)
+    except (TypeError, ValueError):
+        return False
+    if mark <= 0:
+        return False
+    return abs(favorable_r(side, entry, mark, r_dist)) <= TRAIL_MARK_MAX_ABS_R + 1e-12
+
+
 def update_trail_extremes(trail: dict, side: str, entry: float, mark: float, r_dist: float, day: str | None = None) -> dict:
-    """Update MFE and Asia/Shanghai day extreme from a mark (and optional day key)."""
+    """Update MFE and Asia/Shanghai day extreme from a mark (and optional day key).
+
+    Samples with mark <= 0 or |favorable_r| > 5R are ignored for MFE, hit
+    flags, and day_ext (day rollover still applies).
+    """
     out = dict(trail or {})
     today = day or shanghai_day()
     if out.get("day") != today:
         out["day"] = today
         out["day_ext"] = None
-    mark = float(mark)
+    try:
+        mark = float(mark)
+    except (TypeError, ValueError):
+        out["r_dist"] = r_dist
+        return out
+    if not trail_mark_usable(side, entry, mark, r_dist):
+        out["r_dist"] = r_dist
+        return out
     fav = favorable_r(side, entry, mark, r_dist)
     prev_mfe = float(out.get("mfe_r") or 0.0)
     if fav > prev_mfe:
