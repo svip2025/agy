@@ -34,6 +34,7 @@ from bot import statefile
 from bot.paths import RUNTIME_DIR, ensure_parent
 
 DEFAULT_POLL_SEC = 15
+DEFAULT_EQUITY_SAMPLE_SEC = 300
 DEFAULT_INIT_EQUITY_PER_BOOK = 10_000.0
 B4_ENTRY_MAX_DELAY_MS = 15 * 60 * 1000  # refuse stale 4H signals > 15m after close
 DEFAULT_TAKER_FEE_EST = 0.0004
@@ -126,9 +127,11 @@ class TwoBookDaemon:
         state_path: str | None = None,
         heartbeat_path: str | None = None,
         trades_path: str | None = None,
+        equity_path: str | None = None,
         log_path: str | None = None,
         dry_run: bool = False,
         poll_sec: int = DEFAULT_POLL_SEC,
+        equity_sample_sec: int = DEFAULT_EQUITY_SAMPLE_SEC,
         b4_mo_roll: bool = False,
         b4_roll_step_pct: float = 0.10,
         b4_roll_add_frac: float = 0.25,
@@ -143,9 +146,20 @@ class TwoBookDaemon:
         self.state_path = state_path or os.path.join(RUNTIME_DIR, "twobook_state.json")
         self.heartbeat_path = heartbeat_path or os.path.join(RUNTIME_DIR, "twobook_heartbeat.json")
         self.trades_path = trades_path or os.path.join(RUNTIME_DIR, "twobook_trades.jsonl")
+        if equity_path:
+            self.equity_path = equity_path
+        elif trades_path and trades_path.endswith("_trades.jsonl"):
+            self.equity_path = trades_path[: -len("_trades.jsonl")] + "_equity.jsonl"
+        elif state_path:
+            self.equity_path = os.path.join(os.path.dirname(os.path.abspath(state_path)), "twobook_equity.jsonl")
+        else:
+            self.equity_path = os.path.join(RUNTIME_DIR, "twobook_equity.jsonl")
         self.log_path = log_path or os.path.join(RUNTIME_DIR, "twobook_daemon.log")
         self.dry_run = bool(dry_run)
         self.poll_sec = max(5, int(poll_sec))
+        self.equity_sample_sec = max(10, int(equity_sample_sec))
+        self._last_equity_sample_ts = 0.0
+        self._equity_dirty = False
         self.b4_mo_roll = bool(b4_mo_roll)
         self.b4_roll_step_pct = float(b4_roll_step_pct)
         self.b4_roll_add_frac = float(b4_roll_add_frac)
@@ -175,11 +189,49 @@ class TwoBookDaemon:
             pass
 
     def _append_trade(self, row: dict[str, Any]) -> None:
+        self._equity_dirty = True
         try:
             ensure_parent(self.trades_path)
             with open(self.trades_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
         except OSError:
+            pass
+
+    def _maybe_append_equity(self, e0_eq: float, b4_eq: float) -> None:
+        now = time.time()
+        if not self._equity_dirty and (now - self._last_equity_sample_ts) < self.equity_sample_sec:
+            return
+        e0_s = self._state["e0"]
+        b4_s = self._state["b4"]
+        e0_wal = float(e0_s["wallet"])
+        b4_wal = float(b4_s["wallet"])
+        e0_vlt = float(e0_s["sizing"].get("vault_reserved", 0.0))
+        b4_vlt = float(b4_s["sizing"].get("vault_reserved", 0.0))
+        tot_wal = e0_wal + b4_wal
+        tot_eq = e0_eq + b4_eq
+        tot_vlt = e0_vlt + b4_vlt
+        row = {
+            "ms": int(now * 1000),
+            "t": _now_iso(),
+            "e0_wal": round(e0_wal, 4),
+            "e0_eq": round(e0_eq, 4),
+            "e0_vault": round(e0_vlt, 4),
+            "b4_wal": round(b4_wal, 4),
+            "b4_eq": round(b4_eq, 4),
+            "b4_vault": round(b4_vlt, 4),
+            "wallet": round(tot_wal, 4),
+            "equity": round(tot_eq, 4),
+            "vault": round(tot_vlt, 4),
+            "total_eq": round(tot_eq + tot_vlt, 4),
+            "open_pos": len(e0_s["positions"]) + len(b4_s["positions"]),
+        }
+        try:
+            ensure_parent(self.equity_path)
+            with open(self.equity_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            self._last_equity_sample_ts = now
+            self._equity_dirty = False
+        except Exception:
             pass
 
     def _load_or_init_state(self) -> dict[str, Any]:
@@ -265,6 +317,7 @@ class TwoBookDaemon:
             os.replace(tmp, self.heartbeat_path)
         except OSError:
             pass
+        self._maybe_append_equity(e0_eq, b4_eq)
 
     # -- sizer helper --
 
@@ -1069,6 +1122,7 @@ def _runtime_paths(tag: str | None) -> dict[str, str]:
         "state": os.path.join(RUNTIME_DIR, f"{prefix}_state.json"),
         "heartbeat": os.path.join(RUNTIME_DIR, f"{prefix}_heartbeat.json"),
         "trades": os.path.join(RUNTIME_DIR, f"{prefix}_trades.jsonl"),
+        "equity": os.path.join(RUNTIME_DIR, f"{prefix}_equity.jsonl"),
         "log": os.path.join(RUNTIME_DIR, f"{prefix}_daemon.log"),
         "ledger": os.path.join(RUNTIME_DIR, f"{prefix}_ledger.json"),
     }
@@ -1185,6 +1239,7 @@ def main(argv=None) -> int:
         state_path=state_path,
         heartbeat_path=hb_path,
         trades_path=paths["trades"],
+        equity_path=paths["equity"],
         log_path=paths["log"],
         dry_run=dry_run,
         poll_sec=poll_sec,

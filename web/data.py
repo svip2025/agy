@@ -500,6 +500,7 @@ def get_system_status(
     config_dir: str = CONFIG_DIR,
     data_dir: str = DATA_DIR,
     stale_sec: int = STALE_HEARTBEAT_SEC,
+    hide_backtests: bool | None = None,
 ) -> dict[str, Any]:
     now_ts = time.time()
     tb_prefixes = discover_twobook_instances(runtime_dir)
@@ -552,10 +553,15 @@ def get_system_status(
     any_online = any(p["status"] == "online" for p in all_procs)
     any_stale = any(p["status"] == "stale" for p in all_procs)
 
+    show_backtests = (not hide_backtests) if hide_backtests is not None else (run_count > 0)
+
     return {
         "server_time": _now_iso(),
         "mode": "read-only",
         "overall": "backoff" if active_backoff else ("online" if any_online else ("stale" if any_stale else "idle")),
+        "features": {
+            "backtests": bool(show_backtests),
+        },
         "processes": {
             "twobook": {k: v for k, v in twobook_hb.items() if k != "payload"},
             "twobook_instances": [{k: v for k, v in h.items() if k != "payload"} for h in tb_hbs],
@@ -720,6 +726,7 @@ def _load_twobook_instance(runtime_dir: str, prefix: str, now_ts: float) -> dict
                 "exchange": tb_state.get("exchange"),
                 "symbols": tb_state.get("symbols") or [],
                 "sizing_preset": tb_state.get("sizing_preset"),
+                "b4_mo_roll": bool(tb_state.get("b4_mo_roll") or hb_payload.get("b4_mo_roll", False)),
                 "sizing_config": tb_state.get("sizing_config") or {},
                 "created_at": tb_state.get("created_at"),
                 "updated_at": tb_state.get("updated_at"),
@@ -790,6 +797,244 @@ def get_live_data(runtime_dir: str = RUNTIME_DIR) -> dict[str, Any]:
         "twobook": twobook_out,
         "twobook_instances": instances,
         "legacy": legacy_out,
+    }
+
+
+def _downsample_live_points(points: list[dict[str, Any]], max_points: int) -> list[dict[str, Any]]:
+    n = len(points)
+    if n <= max_points or max_points < 4:
+        return points
+    buckets = max(2, (max_points - 2) // 2)
+    step = (n - 2) / buckets
+    out = [points[0]]
+    for b in range(buckets):
+        lo = 1 + int(b * step)
+        hi = 1 + int((b + 1) * step)
+        if lo >= n - 1:
+            break
+        hi = min(n - 1, max(lo + 1, hi))
+        seg = points[lo:hi]
+        min_idx = min(range(len(seg)), key=lambda i: seg[i]["total_eq"])
+        max_idx = max(range(len(seg)), key=lambda i: seg[i]["total_eq"])
+        if min_idx == max_idx:
+            out.append(seg[min_idx])
+        elif min_idx < max_idx:
+            out.append(seg[min_idx])
+            out.append(seg[max_idx])
+        else:
+            out.append(seg[max_idx])
+            out.append(seg[min_idx])
+    out.append(points[-1])
+    return out
+
+
+def _build_instance_equity_series(
+    runtime_dir: str,
+    inst: dict[str, Any],
+    *,
+    now_ms: int,
+    range_key: str = "all",
+    max_points: int = 500,
+) -> dict[str, Any]:
+    prefix = inst["id"]
+    e0_info = inst.get("e0") or {}
+    b4_info = inst.get("b4") or {}
+    comb = inst.get("combined") or {}
+    e0_start = float(e0_info.get("starting_equity") or 10_000.0)
+    b4_start = float(b4_info.get("starting_equity") or 10_000.0)
+    tot_start = float(comb.get("starting_equity") or (e0_start + b4_start))
+
+    eq_file = os.path.join(runtime_dir, f"{prefix}_equity.jsonl")
+    raw_rows = _read_jsonl_tail(eq_file, limit=25_000)
+    source = "equity_jsonl" if raw_rows else "synthesized"
+
+    points: list[dict[str, Any]] = []
+    created_ts = _parse_iso_ts(inst.get("created_at"))
+    created_ms = int(created_ts * 1000) if created_ts else None
+
+    if raw_rows:
+        for r in raw_rows:
+            ms = r.get("ms")
+            if ms is None:
+                ts = _parse_iso_ts(r.get("t"))
+                ms = int(ts * 1000) if ts else None
+            if ms is None:
+                continue
+            e0_eq = float(r.get("e0_eq") if r.get("e0_eq") is not None else e0_start)
+            b4_eq = float(r.get("b4_eq") if r.get("b4_eq") is not None else b4_start)
+            e0_vlt = float(r.get("e0_vault") or 0.0)
+            b4_vlt = float(r.get("b4_vault") or 0.0)
+            vlt = float(r.get("vault") if r.get("vault") is not None else (e0_vlt + b4_vlt))
+            eq = float(r.get("equity") if r.get("equity") is not None else (e0_eq + b4_eq))
+            wal = float(r.get("wallet") if r.get("wallet") is not None else eq)
+            tot_eq = float(r.get("total_eq") if r.get("total_eq") is not None else (eq + vlt))
+            points.append(
+                {
+                    "ms": int(ms),
+                    "t": r.get("t") or dt.datetime.fromtimestamp(int(ms) / 1000).astimezone().isoformat(timespec="seconds"),
+                    "e0_eq": round(e0_eq + e0_vlt, 4),
+                    "b4_eq": round(b4_eq + b4_vlt, 4),
+                    "wallet": round(wal, 4),
+                    "equity": round(eq, 4),
+                    "vault": round(vlt, 4),
+                    "total_eq": round(tot_eq, 4),
+                    "open_pos": int(r.get("open_pos") or 0),
+                }
+            )
+    else:
+        # Synthesize curve from created_at + closed trades + current snapshot
+        if created_ms is not None:
+            points.append(
+                {
+                    "ms": created_ms,
+                    "t": inst.get("created_at"),
+                    "e0_eq": round(e0_start, 4),
+                    "b4_eq": round(b4_start, 4),
+                    "wallet": round(tot_start, 4),
+                    "equity": round(tot_start, 4),
+                    "vault": 0.0,
+                    "total_eq": round(tot_start, 4),
+                    "open_pos": 0,
+                }
+            )
+        trades_chron = list(reversed(inst.get("trades") or []))
+        cur_e0 = e0_start
+        cur_b4 = b4_start
+        for tr in trades_chron:
+            ts = _parse_iso_ts(tr.get("time"))
+            if not ts:
+                continue
+            pnl = float(tr.get("net_pnl") or 0.0)
+            bk = str(tr.get("book") or "").upper()
+            if bk == "E0":
+                cur_e0 += pnl
+            elif bk == "B4":
+                cur_b4 += pnl
+            tot_v = cur_e0 + cur_b4
+            points.append(
+                {
+                    "ms": int(ts * 1000),
+                    "t": tr.get("time"),
+                    "e0_eq": round(cur_e0, 4),
+                    "b4_eq": round(cur_b4, 4),
+                    "wallet": round(tot_v, 4),
+                    "equity": round(tot_v, 4),
+                    "vault": 0.0,
+                    "total_eq": round(tot_v, 4),
+                    "open_pos": 0,
+                }
+            )
+
+    # Anchor start at created_at if first sample is noticeably later
+    if created_ms is not None and points and points[0]["ms"] - created_ms > 60_000:
+        points.insert(
+            0,
+            {
+                "ms": created_ms,
+                "t": inst.get("created_at"),
+                "e0_eq": round(e0_start, 4),
+                "b4_eq": round(b4_start, 4),
+                "wallet": round(tot_start, 4),
+                "equity": round(tot_start, 4),
+                "vault": 0.0,
+                "total_eq": round(tot_start, 4),
+                "open_pos": 0,
+            },
+        )
+
+    # Append live real-time snapshot as latest point
+    if inst.get("available") and comb:
+        hb = inst.get("heartbeat") or {}
+        live_ts = _parse_iso_ts(hb.get("time") or inst.get("updated_at"))
+        live_ms = int(live_ts * 1000) if live_ts else now_ms
+        if not points or live_ms > points[-1]["ms"]:
+            e0_tot = float(e0_info.get("equity") or e0_start) + float(e0_info.get("vault_reserved") or 0.0)
+            b4_tot = float(b4_info.get("equity") or b4_start) + float(b4_info.get("vault_reserved") or 0.0)
+            points.append(
+                {
+                    "ms": live_ms,
+                    "t": hb.get("time") or inst.get("updated_at") or _now_iso(),
+                    "e0_eq": round(e0_tot, 4),
+                    "b4_eq": round(b4_tot, 4),
+                    "wallet": round(float(comb.get("wallet") or tot_start), 4),
+                    "equity": round(float(comb.get("equity") or tot_start), 4),
+                    "vault": round(float(comb.get("vault_reserved") or 0.0), 4),
+                    "total_eq": round(float(comb.get("total_with_vault") or tot_start), 4),
+                    "open_pos": int(comb.get("open_positions") or 0),
+                }
+            )
+
+    points.sort(key=lambda x: x["ms"])
+
+    # Compute running drawdown & return % before range slicing
+    peak = None
+    for p in points:
+        te = p["total_eq"]
+        if peak is None or te > peak:
+            peak = te
+        p["dd_pct"] = round(((te - peak) / peak) if peak > 0 else 0.0, 6)
+        p["ret_pct"] = round(((te - tot_start) / tot_start) if tot_start > 0 else 0.0, 6)
+        p["e0_ret_pct"] = round(((p["e0_eq"] - e0_start) / e0_start) if e0_start > 0 else 0.0, 6)
+        p["b4_ret_pct"] = round(((p["b4_eq"] - b4_start) / b4_start) if b4_start > 0 else 0.0, 6)
+
+    # Filter by time window
+    win_map = {"24h": 86_400_000, "7d": 7 * 86_400_000, "30d": 30 * 86_400_000}
+    win_ms = win_map.get(str(range_key or "all").lower())
+    if win_ms and points:
+        cutoff = now_ms - win_ms
+        in_win = [p for p in points if p["ms"] >= cutoff]
+        before = [p for p in points if p["ms"] < cutoff]
+        if before and len(in_win) < len(points):
+            in_win.insert(0, before[-1])
+        points = in_win if in_win else points[-2:]
+
+    total_pts = len(points)
+    sampled = _downsample_live_points(points, max_points=max_points)
+    return {
+        "id": prefix,
+        "tag": inst.get("tag") or "default",
+        "exchange": inst.get("exchange") or (inst.get("heartbeat") or {}).get("exchange") or "",
+        "sizing_preset": inst.get("sizing_preset") or "",
+        "b4_mo_roll": bool(inst.get("b4_mo_roll", False)),
+        "starting_equity": round(tot_start, 4),
+        "e0_starting_equity": round(e0_start, 4),
+        "b4_starting_equity": round(b4_start, 4),
+        "source": source,
+        "total_points": total_pts,
+        "points": sampled,
+    }
+
+
+def get_live_equity_series(
+    *,
+    runtime_dir: str = RUNTIME_DIR,
+    instance_id: str | None = None,
+    range_key: str = "all",
+    max_points: int = 500,
+) -> dict[str, Any]:
+    now_ts = time.time()
+    now_ms = int(now_ts * 1000)
+    prefixes = discover_twobook_instances(runtime_dir)
+    if instance_id and instance_id != "all":
+        prefixes = [p for p in prefixes if p == instance_id]
+    series: list[dict[str, Any]] = []
+    for p in prefixes:
+        inst = _load_twobook_instance(runtime_dir, p, now_ts)
+        if not inst.get("available"):
+            continue
+        series.append(
+            _build_instance_equity_series(
+                runtime_dir,
+                inst,
+                now_ms=now_ms,
+                range_key=range_key,
+                max_points=max_points,
+            )
+        )
+    return {
+        "server_time": _now_iso(),
+        "range": range_key,
+        "instances": series,
     }
 
 

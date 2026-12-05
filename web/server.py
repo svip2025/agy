@@ -31,12 +31,14 @@ class DashboardServer(ThreadingHTTPServer):
         data_dir: str = DATA_DIR,
         docs_dir: str = DOCS_DIR,
         static_dir: str = STATIC_DIR,
+        hide_backtests: bool | None = None,
     ) -> None:
         self.runtime_dir = runtime_dir
         self.config_dir = config_dir
         self.data_dir = data_dir
         self.docs_dir = docs_dir
         self.static_dir = static_dir
+        self.hide_backtests = hide_backtests
         self.stop_event = threading.Event()
         self.sse_sem = threading.BoundedSemaphore(self.MAX_SSE_CLIENTS)
         super().__init__(server_address, DashboardHandler)
@@ -117,12 +119,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     runtime_dir=self.server.runtime_dir,
                     config_dir=self.server.config_dir,
                     data_dir=self.server.data_dir,
+                    hide_backtests=self.server.hide_backtests,
                 )
             )
             return
 
         if path == "/api/live":
             self._send_json(D.get_live_data(runtime_dir=self.server.runtime_dir))
+            return
+
+        if path == "/api/live/equity":
+            inst_id = (qs.get("instance") or ["all"])[0]
+            range_key = (qs.get("range") or ["all"])[0]
+            max_points = max(40, min(1500, self._int_param(qs, "max_points", 500)))
+            self._send_json(
+                D.get_live_equity_series(
+                    runtime_dir=self.server.runtime_dir,
+                    instance_id=inst_id,
+                    range_key=range_key,
+                    max_points=max_points,
+                )
+            )
             return
 
         if path == "/api/logs":
@@ -336,6 +353,7 @@ def create_server(
     config_dir: str = CONFIG_DIR,
     data_dir: str = DATA_DIR,
     docs_dir: str = DOCS_DIR,
+    hide_backtests: bool | None = None,
 ) -> DashboardServer:
     return DashboardServer(
         (host, port),
@@ -343,4 +361,5 @@ def create_server(
         config_dir=config_dir,
         data_dir=data_dir,
         docs_dir=docs_dir,
+        hide_backtests=hide_backtests,
     )

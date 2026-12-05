@@ -356,6 +356,56 @@ class WebDashboardTest(unittest.TestCase):
         self.assertEqual(by_id["twobook_paper5"]["exchange"], "paper:bybit")
         self.assertEqual(by_id["twobook_paper5"]["e0"]["pending"][0]["created_ms"], 1767200000000)
 
+    def test_live_equity_series_and_backtests_feature_flag(self) -> None:
+        # Write real equity.jsonl history for primary instance
+        now_ms = int(time.time() * 1000)
+        eq_path = os.path.join(self.runtime, "twobook_equity.jsonl")
+        with open(eq_path, "w", encoding="utf-8") as f:
+            for idx, delta in enumerate((0.0, 250.0, -100.0, 420.5)):
+                row = {
+                    "ms": now_ms - (4 - idx) * 600_000,
+                    "t": dt.datetime.fromtimestamp((now_ms - (4 - idx) * 600_000) / 1000).astimezone().isoformat(timespec="seconds"),
+                    "e0_wal": 10000.0 + delta,
+                    "e0_eq": 10000.0 + delta,
+                    "e0_vault": 0.0,
+                    "b4_wal": 10000.0,
+                    "b4_eq": 10000.0,
+                    "b4_vault": 0.0,
+                    "wallet": 20000.0 + delta,
+                    "equity": 20000.0 + delta,
+                    "vault": 0.0,
+                    "total_eq": 20000.0 + delta,
+                    "open_pos": 1 if idx == 3 else 0,
+                }
+                f.write(json.dumps(row) + "\n")
+
+        code, eq = self._get("/api/live/equity?instance=twobook&range=24h")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(eq["instances"]), 1)
+        inst = eq["instances"][0]
+        self.assertEqual(inst["source"], "equity_jsonl")
+        self.assertGreaterEqual(len(inst["points"]), 4)
+        self.assertTrue(any(p["dd_pct"] < 0 for p in inst["points"]))
+
+        # Manifest served cleanly for PWA
+        code_m, manifest = self._get("/manifest.json")
+        self.assertEqual(code_m, 200)
+        self.assertEqual(manifest["display"], "standalone")
+
+        # Backtests feature flag: auto-shown when runs exist, auto-hidden when empty, force-hidden via override
+        st_with = D.get_system_status(runtime_dir=self.runtime, config_dir=self.config, data_dir=self.data)
+        self.assertTrue(st_with["features"]["backtests"])
+
+        st_forced_hide = D.get_system_status(
+            runtime_dir=self.runtime, config_dir=self.config, data_dir=self.data, hide_backtests=True
+        )
+        self.assertFalse(st_forced_hide["features"]["backtests"])
+
+        empty_data = os.path.join(self.base, "empty_backtest_data")
+        os.makedirs(empty_data, exist_ok=True)
+        st_empty = D.get_system_status(runtime_dir=self.runtime, config_dir=self.config, data_dir=empty_data)
+        self.assertFalse(st_empty["features"]["backtests"])
+
 
 if __name__ == "__main__":
     unittest.main()

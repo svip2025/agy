@@ -30,7 +30,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config-dir", default=CONFIG_DIR, help="Override config/ directory")
     p.add_argument("--data-dir", default=DATA_DIR, help="Override backtest_data/ directory")
     p.add_argument("--docs-dir", default=DOCS_DIR, help="Override docs/ directory")
+    p.add_argument(
+        "--hide-backtests",
+        action="store_true",
+        default=None,
+        help="Force hide the Backtests tab (default: auto-hide when backtest_data/runs has 0 runs; env WEB_HIDE_BACKTESTS=1)",
+    )
     return p
+
+
+def _resolve_hide_backtests(cli_flag: bool | None) -> bool | None:
+    if cli_flag is True:
+        return True
+    env_val = os.environ.get("WEB_HIDE_BACKTESTS")
+    if env_val is None or env_val.strip() == "":
+        return None
+    low = env_val.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -42,6 +62,7 @@ def main(argv: list[str] | None = None) -> int:
         config_dir=args.config_dir,
         data_dir=args.data_dir,
         docs_dir=args.docs_dir,
+        hide_backtests=_resolve_hide_backtests(args.hide_backtests),
     )
 
     def _shutdown(_sig, _frame):

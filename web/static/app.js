@@ -2,10 +2,11 @@
   "use strict";
 
   const VIEW_META = {
-    overview: ["系统总览与健康状态", "监控进程心跳、限频退避、双账本资金与回撤刹车状态"],
-    live: ["实盘持仓与双账本状态", "E0 / B4 独立账本、追踪止损、滚仓与冷却期监控"],
-    logs: ["实时日志流中心", "支持 SSE 实时增量追踪、级别着色与关键词/正则检索"],
-    backtests: ["回测分析与多方案对比", "资金曲线、水下回撤、多组归一化叠加与本地 K 线交易复盘"],
+    overview: ["总览与状态", "监控进程心跳、Bybit 模拟盘权益曲线、双账本资金与回撤刹车状态"],
+    compare: ["多方案对比", "同图对比各前推方案收益率曲线、当前持仓与历史平仓记录"],
+    live: ["实盘详情", "E0 / B4 独立账本、挂单 Pending OCO、追踪止损、滚仓与冷却期"],
+    logs: ["实时日志流", "支持 SSE 实时增量追踪、级别着色与关键词/正则检索"],
+    backtests: ["回测分析对比", "资金曲线、水下回撤、多组归一化叠加与本地 K 线交易复盘"],
   };
 
   const state = {
@@ -14,7 +15,17 @@
     pollTimer: null,
     status: null,
     live: null,
+    showBacktests: false,
     selectedInstanceId: null,
+    // Live equity series
+    ovChartMode: "total", // total | books | ret
+    ovChartRange: "all",
+    ovEquitySeries: null,
+    cmpChartMode: "ret", // ret | equity
+    cmpChartRange: "all",
+    cmpEquityMap: {},
+    cmpHiddenSchemes: new Set(),
+    // Backtests
     backtests: [],
     selectedRunId: null,
     selectedBook: "combined",
@@ -33,6 +44,7 @@
     logLines: 500,
     logEntries: [],
     logAutoScroll: true,
+    logWrap: true,
     logEventSource: null,
     // K-line modal
     activeTrade: null,
@@ -85,7 +97,7 @@
     const h = Math.floor((s % 86400) / 3600);
     const m = Math.floor((s % 3600) / 60);
     const r = s % 60;
-    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (d > 0) return `${d}d ${h}h`;
     if (h > 0) return `${h}h ${m}m`;
     if (m > 0) return `${m}m ${r}s`;
     return `${r}s`;
@@ -97,6 +109,11 @@
     if (isNaN(d.getTime())) return "--";
     const pad = (x) => String(x).padStart(2, "0");
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function fmtTimeShort(iso) {
+    if (!iso) return "--";
+    return String(iso).slice(5, 16).replace("T", " ");
   }
 
   function clsSign(v) {
@@ -117,105 +134,17 @@
     return res.json();
   }
 
-  // ---------------- View Switching ----------------
-
-  function switchView(view) {
-    state.activeView = view;
-    document.querySelectorAll(".nav-item").forEach((el) => {
-      el.classList.toggle("active", el.dataset.view === view);
-    });
-    document.querySelectorAll(".view").forEach((el) => {
-      el.classList.toggle("active", el.id === `view-${view}`);
-    });
-    const meta = VIEW_META[view] || ["AGY Monitor", ""];
-    $("page-title").textContent = meta[0];
-    $("page-subtitle").textContent = meta[1];
-
-    if (view === "logs") {
-      populateLogFiles();
-      if (state.logFile && !state.logEntries.length) loadLogTail();
-    } else if (view === "backtests") {
-      if (!state.backtests.length) {
-        loadBacktests();
-      } else if (state.currentDetail) {
-        requestAnimationFrame(() => renderDetailCharts());
-      }
-    }
+  function shortInstName(instOrId) {
+    const id = typeof instOrId === "string" ? instOrId : instOrId?.id || "twobook";
+    return id === "twobook" ? "主实例 (Bybit)" : id.replace(/^twobook_/, "");
   }
 
-  // ---------------- Status & Live Polling ----------------
-
-  async function refreshRuntime() {
-    try {
-      const [status, live] = await Promise.all([apiGet("/api/status"), apiGet("/api/live")]);
-      state.status = status;
-      state.live = live;
-      const now = new Date();
-      $("last-sync-time").textContent = now.toTimeString().slice(0, 8);
-      renderTopStatus();
-      renderOverview();
-      renderLive();
-      populateLogFiles();
-    } catch (ex) {
-      $("top-overall-text").textContent = `接口异常: ${ex.message}`;
-      $("top-overall-dot").className = "dot dot-red";
-    }
-  }
-
-  function renderTopStatus() {
-    const st = state.status;
-    if (!st) return;
-    const map = {
-      online: ["运行中 Online", "dot-green", "online", "LIVE"],
-      backoff: ["限频退避中", "dot-amber", "backoff", "BACKOFF"],
-      stale: ["心跳超时 Stale", "dot-amber", "stale", "STALE"],
-      idle: ["空闲 / 未启动", "dot", "", "IDLE"],
-    };
-    const [label, dotCls, badgeCls, badgeText] = map[st.overall] || map.idle;
-    $("top-overall-dot").className = `dot ${dotCls}`;
-    $("top-overall-text").textContent = label;
-    const bOverall = $("nav-badge-overall");
-    bOverall.textContent = badgeText;
-    bOverall.className = `nav-badge ${badgeCls}`;
-
-    const tbInstances = state.live?.twobook_instances || (state.live?.twobook ? [state.live.twobook] : []);
-    const tbOpenPos = tbInstances.reduce((acc, inst) => acc + (inst?.combined?.open_positions || 0), 0);
-    const openPos = tbOpenPos + (state.live?.legacy?.state?.positions?.length || 0);
-    $("nav-badge-pos").textContent = String(openPos);
-    $("nav-badge-logs").textContent = String(st.counts?.log_files || 0);
-    $("nav-badge-runs").textContent = String(st.counts?.backtest_runs || 0);
-  }
-
-  // ---------------- Render Overview ----------------
-
-  function renderProcessCard(title, sub, p, extras) {
-    const stMap = {
-      online: ["在线", "pill-green", "online"],
-      stale: ["心跳陈旧", "pill-amber", "stale"],
-      offline: ["未运行", "", "offline"],
-    };
-    const [text, pillCls, cardCls] = stMap[p.status] || stMap.offline;
-    const kvHtml = extras
-      .map(
-        ([k, v]) => `<div class="proc-kv"><span>${esc(k)}</span><span class="mono">${esc(v)}</span></div>`
-      )
-      .join("");
-    const errHtml = p.last_error
-      ? `<div class="pill pill-red" style="justify-content:flex-start;border-radius:6px;white-space:normal;">${esc(p.last_error)}</div>`
-      : "";
-    return `
-      <div class="proc-card ${cardCls}">
-        <div class="proc-top">
-          <div>
-            <div class="proc-title">${esc(title)}</div>
-            <div class="panel-sub">${esc(sub)}</div>
-          </div>
-          <span class="pill ${pillCls}">${text}</span>
-        </div>
-        <div class="proc-meta">${kvHtml}</div>
-        ${errHtml}
-      </div>
-    `;
+  function instanceChipLabel(inst) {
+    const id = inst?.id || "twobook";
+    const tag = id === "twobook" ? "主实例" : id.replace(/^twobook_/, "");
+    const preset = inst?.sizing_preset || inst?.heartbeat?.sizing_preset || "";
+    const roll = inst?.b4_mo_roll ? "+Mo" : "";
+    return preset ? `${tag} · ${preset}${roll}` : tag;
   }
 
   function getTwobookInstances() {
@@ -232,20 +161,322 @@
       const hit = list.find((x) => x.id === state.selectedInstanceId);
       if (hit) return hit;
     }
-    return list[0];
+    return list.find((x) => x.id === "twobook") || list[0];
   }
 
-  function instanceLabel(inst) {
-    const id = inst?.id || "twobook";
-    const preset = inst?.sizing_preset || inst?.heartbeat?.sizing_preset || "";
-    const ex = inst?.exchange || inst?.heartbeat?.exchange || "";
-    const tag = id === "twobook" ? "主实例" : id.replace(/^twobook_/, "");
-    return [tag, preset, ex].filter(Boolean).join(" · ");
+  function getPrimaryBybitInstance() {
+    const list = getTwobookInstances().filter((x) => x && x.available);
+    if (!list.length) return null;
+    if (state.selectedInstanceId) {
+      const picked = list.find((x) => x.id === state.selectedInstanceId);
+      if (picked) return picked;
+    }
+    return (
+      list.find((x) => x.id === "twobook") ||
+      list.find((x) => !String(x.exchange || "").startsWith("paper")) ||
+      list[0]
+    );
+  }
+
+  // ---------------- View Switching ----------------
+
+  function switchView(view) {
+    if (view === "backtests" && !state.showBacktests) {
+      view = "overview";
+    }
+    state.activeView = view;
+    document.querySelectorAll(".nav-item, .m-tab").forEach((el) => {
+      el.classList.toggle("active", el.dataset.view === view);
+    });
+    document.querySelectorAll(".view").forEach((el) => {
+      el.classList.toggle("active", el.id === `view-${view}`);
+    });
+    const meta = VIEW_META[view] || ["AGY Monitor", ""];
+    $("page-title").textContent = meta[0];
+    $("page-subtitle").textContent = meta[1];
+
+    if (view === "overview") {
+      requestAnimationFrame(() => renderOverviewChart());
+    } else if (view === "compare") {
+      renderCompareView();
+      refreshCompareEquity();
+    } else if (view === "logs") {
+      populateLogFiles();
+      if (state.logFile && !state.logEntries.length) loadLogTail();
+    } else if (view === "backtests") {
+      if (!state.backtests.length) {
+        loadBacktests();
+      } else if (state.currentDetail) {
+        requestAnimationFrame(() => renderDetailCharts());
+      }
+    }
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+
+  // ---------------- Status, Live & Equity Polling ----------------
+
+  async function refreshRuntime() {
+    try {
+      const [status, live] = await Promise.all([apiGet("/api/status"), apiGet("/api/live")]);
+      state.status = status;
+      state.live = live;
+
+      // Feature toggle for backtests (auto-hidden on VPS with 0 runs)
+      const showBT = Boolean(status.features ? status.features.backtests : (status.counts?.backtest_runs || 0) > 0);
+      applyBacktestsVisibility(showBT);
+
+      const now = new Date();
+      const tStr = now.toTimeString().slice(0, 8);
+      $("last-sync-time").textContent = tStr;
+      $("mobile-sync-time").textContent = tStr.slice(0, 5);
+      updatePollIndicators();
+
+      renderTopStatus();
+      renderOverview();
+      renderCompareView();
+      renderLive();
+      populateLogFiles();
+
+      // Refresh equity curves for active chart panels
+      refreshOverviewEquity();
+      if (state.activeView === "compare") {
+        refreshCompareEquity();
+      }
+      if (showBT && !state.backtests.length) {
+        loadBacktests();
+      }
+    } catch (ex) {
+      $("top-overall-text").textContent = `接口异常`;
+      $("top-overall-dot").className = "dot dot-red";
+    }
+  }
+
+  function applyBacktestsVisibility(show) {
+    state.showBacktests = show;
+    const navBtn = $("nav-item-backtests");
+    const mBtn = $("m-tab-backtests");
+    const ovPanel = $("ov-runs-panel");
+    if (navBtn) navBtn.style.display = show ? "" : "none";
+    if (mBtn) mBtn.style.display = show ? "" : "none";
+    if (ovPanel) ovPanel.style.display = show ? "" : "none";
+    if (!show && state.activeView === "backtests") {
+      switchView("overview");
+    }
+  }
+
+  function updatePollIndicators() {
+    $("btn-toggle-poll").textContent = state.autoPoll ? "自动 5s" : "已暂停";
+    const mDot = $("mobile-poll-dot");
+    if (mDot) {
+      mDot.className = state.autoPoll ? "dot dot-green" : "dot dot-amber";
+    }
+  }
+
+  async function refreshOverviewEquity() {
+    const target = getPrimaryBybitInstance();
+    if (!target) {
+      state.ovEquitySeries = null;
+      renderOverviewChart();
+      return;
+    }
+    try {
+      const qs = new URLSearchParams({
+        instance: target.id,
+        range: state.ovChartRange,
+        max_points: "400",
+      });
+      const res = await apiGet(`/api/live/equity?${qs.toString()}`);
+      state.ovEquitySeries = (res.instances || [])[0] || null;
+      if (state.activeView === "overview") {
+        renderOverviewChart();
+      }
+    } catch (_) {}
+  }
+
+  async function refreshCompareEquity() {
+    try {
+      const qs = new URLSearchParams({
+        instance: "all",
+        range: state.cmpChartRange,
+        max_points: "400",
+      });
+      const res = await apiGet(`/api/live/equity?${qs.toString()}`);
+      const map = {};
+      for (const item of res.instances || []) {
+        map[item.id] = item;
+      }
+      state.cmpEquityMap = map;
+      if (state.activeView === "compare") {
+        renderCompareChart();
+      }
+    } catch (_) {}
+  }
+
+  function renderTopStatus() {
+    const st = state.status;
+    if (!st) return;
+    const map = {
+      online: ["在线", "dot-green", "online", "LIVE"],
+      backoff: ["退避中", "dot-amber", "backoff", "BACKOFF"],
+      stale: ["超时", "dot-amber", "stale", "STALE"],
+      idle: ["空闲", "dot", "", "IDLE"],
+    };
+    const [label, dotCls, badgeCls, badgeText] = map[st.overall] || map.idle;
+    $("top-overall-dot").className = `dot ${dotCls}`;
+    $("top-overall-text").textContent = label;
+    const bOverall = $("nav-badge-overall");
+    bOverall.textContent = badgeText;
+    bOverall.className = `nav-badge ${badgeCls}`;
+    const mDot = $("m-dot-overall");
+    if (mDot) mDot.className = `m-tab-dot ${badgeCls}`;
+
+    const tbInstances = getTwobookInstances().filter((x) => x && x.available);
+    const tbOpenPos = tbInstances.reduce((acc, inst) => acc + (inst?.combined?.open_positions || 0), 0);
+    const openPos = tbOpenPos + (state.live?.legacy?.state?.positions?.length || 0);
+    const logCnt = st.counts?.log_files || 0;
+    const runCnt = st.counts?.backtest_runs || 0;
+
+    $("nav-badge-schemes").textContent = String(tbInstances.length);
+    $("nav-badge-pos").textContent = String(openPos);
+    $("nav-badge-logs").textContent = String(logCnt);
+    $("nav-badge-runs").textContent = String(runCnt);
+
+    setMobileBadge("m-badge-schemes", tbInstances.length);
+    setMobileBadge("m-badge-pos", openPos);
+    setMobileBadge("m-badge-logs", logCnt);
+    setMobileBadge("m-badge-runs", runCnt);
+  }
+
+  function setMobileBadge(id, count) {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = String(count);
+    el.classList.toggle("zero", !count);
+  }
+
+  // ---------------- Render Overview ----------------
+
+  function renderProcessCard(title, sub, p, extras) {
+    const stMap = {
+      online: ["在线", "pill-green", "online"],
+      stale: ["陈旧", "pill-amber", "stale"],
+      offline: ["离线", "", "offline"],
+    };
+    const [text, pillCls, cardCls] = stMap[p.status] || stMap.offline;
+    const kvHtml = extras
+      .map(([k, v]) => `<div class="proc-kv"><span>${esc(k)}</span><span class="mono">${esc(v)}</span></div>`)
+      .join("");
+    const errHtml = p.last_error
+      ? `<div class="pill pill-red" style="justify-content:flex-start;border-radius:6px;white-space:normal;">${esc(p.last_error)}</div>`
+      : "";
+    return `
+      <div class="proc-card ${cardCls}">
+        <div class="proc-top">
+          <div style="min-width:0;">
+            <div class="proc-title">${esc(title)}</div>
+            <div class="panel-sub">${esc(sub)}</div>
+          </div>
+          <span class="pill ${pillCls}">${text}</span>
+        </div>
+        <div class="proc-meta">${kvHtml}</div>
+        ${errHtml}
+      </div>
+    `;
+  }
+
+  function renderOverviewChart() {
+    const s = state.ovEquitySeries;
+    const canvas = $("canvas-ov-equity");
+    const ddWrap = $("ov-dd-wrap");
+    if (!canvas) return;
+    if (!s || !s.points || !s.points.length) {
+      $("ov-chart-title").textContent = "Bybit 模拟盘权益曲线";
+      $("ov-chart-sub").textContent = "等待实例心跳与净值采样（启动后每 5 分钟及平仓自动记录）";
+      $("ov-eq-hover-info").textContent = "暂无采样点";
+      ddWrap.style.display = "none";
+      window.AGYCharts.drawEmpty(canvas, "等待运行实例写入净值数据");
+      return;
+    }
+
+    const name = shortInstName(s.id);
+    const presetTag = `${s.sizing_preset || ""}${s.b4_mo_roll ? " + MoRoll" : ""}`;
+    $("ov-chart-title").textContent = `${name} 权益曲线`;
+    $("ov-chart-sub").textContent = `${s.exchange || "-"} · ${presetTag} · ${s.source === "equity_jsonl" ? "历史采样" : "实时合成"} (${s.total_points} 点)`;
+
+    const pts = s.points;
+    const mode = state.ovChartMode;
+    let series = [];
+    let isPct = false;
+
+    if (mode === "total") {
+      $("ov-chart-legend").innerHTML = `<span class="cyan">● 总权益(含金库)</span> <span class="dim" style="margin-left:8px;">--- 钱包(含金库)</span>`;
+      series = [
+        { name: "总权益", color: "#38bdf8", fill: true, points: pts.map((p) => ({ ms: p.ms, t: p.t, y: p.total_eq, raw: p })) },
+        { name: "钱包", color: "#94a3b8", dashed: true, width: 1.25, points: pts.map((p) => ({ ms: p.ms, t: p.t, y: (p.wallet || 0) + (p.vault || 0), raw: p })) },
+      ];
+    } else if (mode === "books") {
+      $("ov-chart-legend").innerHTML = `<span class="cyan">● Book A · E0</span> <span class="violet" style="margin-left:8px;">● Book B · B4</span>`;
+      series = [
+        { name: "E0", color: "#38bdf8", points: pts.map((p) => ({ ms: p.ms, t: p.t, y: p.e0_eq, raw: p })) },
+        { name: "B4", color: "#a78bfa", points: pts.map((p) => ({ ms: p.ms, t: p.t, y: p.b4_eq, raw: p })) },
+      ];
+    } else {
+      isPct = true;
+      $("ov-chart-legend").innerHTML = `<span class="cyan">● 合并收益率%</span> <span class="pos" style="margin-left:8px;">● E0%</span> <span class="violet" style="margin-left:8px;">● B4%</span>`;
+      series = [
+        { name: "合并", color: "#38bdf8", fill: true, points: pts.map((p) => ({ ms: p.ms, t: p.t, y: p.ret_pct, raw: p })) },
+        { name: "E0", color: "#10b981", width: 1.3, points: pts.map((p) => ({ ms: p.ms, t: p.t, y: p.e0_ret_pct, raw: p })) },
+        { name: "B4", color: "#a78bfa", width: 1.3, points: pts.map((p) => ({ ms: p.ms, t: p.t, y: p.b4_ret_pct, raw: p })) },
+      ];
+    }
+
+    const latest = pts[pts.length - 1];
+    const defaultHint = `最新 ${fmtNum(latest.total_eq)} (${fmtPct(latest.ret_pct, 2, true)})`;
+    $("ov-eq-hover-info").textContent = defaultHint;
+
+    window.AGYCharts.drawLineChart(canvas, series, {
+      isPct,
+      zeroLine: isPct,
+      endDots: pts.length <= 24,
+      onHover: (hits) => {
+        if (!hits || !hits.length) {
+          $("ov-eq-hover-info").textContent = defaultHint;
+          return;
+        }
+        const raw = hits[0].point.raw;
+        $("ov-eq-hover-info").textContent = `${fmtTimeShort(raw.t)} | 总 ${fmtNum(raw.total_eq)} (${fmtPct(raw.ret_pct, 2, true)}) | E0 ${fmtNum(raw.e0_eq)} / B4 ${fmtNum(raw.b4_eq)}`;
+      },
+    });
+
+    // Show underwater drawdown chart when meaningful drawdown exists
+    const minDd = Math.min(...pts.map((p) => p.dd_pct || 0));
+    if (minDd < -0.0005) {
+      ddWrap.style.display = "block";
+      const ddPts = pts.map((p) => ({ ms: p.ms, t: p.t, y: p.dd_pct, raw: p }));
+      window.AGYCharts.drawLineChart(
+        $("canvas-ov-dd"),
+        [{ name: "回撤", color: "#f43f5e", fill: true, points: ddPts }],
+        {
+          isPct: true,
+          underwater: true,
+          onHover: (hits) => {
+            if (!hits || !hits.length) {
+              $("ov-dd-hover-info").textContent = `最大回撤 ${fmtPct(minDd, 2)}`;
+              return;
+            }
+            const raw = hits[0].point.raw;
+            $("ov-dd-hover-info").textContent = `${fmtTimeShort(raw.t)} | DD ${fmtPct(raw.dd_pct, 2)}`;
+          },
+        }
+      );
+      $("ov-dd-hover-info").textContent = `最大回撤 ${fmtPct(minDd, 2)}`;
+    } else {
+      ddWrap.style.display = "none";
+    }
   }
 
   function renderOverview() {
     const st = state.status;
-    const live = state.live;
     if (!st) return;
 
     const tbList = Array.isArray(st.processes.twobook_instances) && st.processes.twobook_instances.length
@@ -256,39 +487,35 @@
 
     const tbCardsHtml = tbList
       .map((tb) => {
-        const title = tb.id && tb.id !== "twobook" ? `E0 + B4 · ${tb.tag || tb.id}` : "E0 + B4 双账本引擎";
-        const sub = tb.id && tb.id !== "twobook" ? `bot.twobook_daemon (--tag ${tb.tag || tb.id})` : "bot.twobook_daemon";
-        const presetLabel = `${tb.sizing_preset || "-"}${tb.b4_mo_roll ? " + MoRoll" : ""}`;
+        const title = tb.id && tb.id !== "twobook" ? tb.tag || tb.id : "Bybit 主实例";
+        const sub = tb.id && tb.id !== "twobook" ? `twobook_daemon (--tag ${tb.tag || tb.id})` : "bot.twobook_daemon";
+        const presetLabel = `${tb.sizing_preset || "-"}${tb.b4_mo_roll ? "+Mo" : ""}`;
         return renderProcessCard(title, sub, tb, [
-          ["心跳延迟", tb.age_sec != null ? `${tb.age_sec}s` : "--"],
-          ["运行时长", fmtDuration(tb.uptime_sec)],
-          ["交易所 / 模式", tb.exchange ? `${tb.exchange}${tb.dry_run ? " (DRY)" : ""}` : "--"],
-          ["Ticks / Preset", tb.ticks != null ? `${tb.ticks} · ${presetLabel}` : "--"],
+          ["延迟", tb.age_sec != null ? `${tb.age_sec}s` : "--"],
+          ["运行", fmtDuration(tb.uptime_sec)],
+          ["模式", tb.exchange ? `${tb.exchange}${tb.dry_run ? "(D)" : ""}` : "--"],
+          ["方案", presetLabel],
         ]);
       })
       .join("");
 
-    const legacyCardsHtml =
+    const extraCardsHtml =
       (dm && dm.status && dm.status !== "offline"
-        ? renderProcessCard("21.2 模拟盘守护进程", "bot.daemon", dm, [
-            ["心跳延迟", dm.age_sec != null ? `${dm.age_sec}s` : "--"],
-            ["PID 存活", dm.pid ? `${dm.pid} (${dm.pid_alive ? "活" : "死"})` : "--"],
-            ["当前阶段", dm.stage || "--"],
-            ["心跳源", dm.source || "--"],
+        ? renderProcessCard("21.2 守护进程", "bot.daemon", dm, [
+            ["延迟", dm.age_sec != null ? `${dm.age_sec}s` : "--"],
+            ["PID", dm.pid ? `${dm.pid}` : "--"],
           ])
         : "") +
       (ob && ob.status && ob.status !== "offline"
-        ? renderProcessCard("只读行情观测循环", "bot.observe", ob, [
-            ["心跳延迟", ob.age_sec != null ? `${ob.age_sec}s` : "--"],
-            ["PID 存活", ob.pid ? `${ob.pid} (${ob.pid_alive ? "活" : "死"})` : "--"],
-            ["当前阶段", ob.stage || "--"],
-            ["心跳源", ob.source || "--"],
+        ? renderProcessCard("行情观测循环", "bot.observe", ob, [
+            ["延迟", ob.age_sec != null ? `${ob.age_sec}s` : "--"],
+            ["阶段", ob.stage || "--"],
           ])
         : "");
 
-    $("overview-process-grid").innerHTML = tbCardsHtml + legacyCardsHtml;
+    $("overview-process-grid").innerHTML = tbCardsHtml + extraCardsHtml;
 
-    // TwoBook Equity & Brake Panel (+ Multi-instance A/B comparison table)
+    // TwoBook Equity & Brake Panel
     const allInst = getTwobookInstances().filter((x) => x && x.available && x.combined);
     const tbLive = getActiveTwobook();
     if (tbLive && tbLive.available && tbLive.combined) {
@@ -296,48 +523,13 @@
       const e0 = tbLive.e0;
       const b4 = tbLive.b4;
       const cmpHtml = allInst.length > 1
-        ? `
-          <div class="table-wrap" style="margin-bottom:14px;">
-            <table>
-              <thead>
-                <tr>
-                  <th>实例</th><th>交易所</th><th>方案 Preset</th>
-                  <th class="num">E0 权益</th><th class="num">B4 权益</th><th class="num">总权益(含金库)</th>
-                  <th class="num">收益率</th><th class="num">Slot(E0/B4)</th>
-                  <th class="num">回撤(E0/B4)</th><th class="num">持仓 / 成交</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${allInst
-                  .map((inst) => {
-                    const ic = inst.combined;
-                    const ie0 = inst.e0;
-                    const ib4 = inst.b4;
-                    const activeCls = inst.id === tbLive.id ? "selected" : "";
-                    return `
-                    <tr class="clickable ${activeCls}" data-pick-inst="${esc(inst.id)}">
-                      <td class="mono">${esc(inst.id)}</td>
-                      <td><span class="pill ${String(inst.exchange || "").startsWith("paper") ? "pill-violet" : "pill-cyan"}">${esc(inst.exchange || "-")}</span></td>
-                      <td><span class="pill">${esc(inst.sizing_preset || "-")}</span></td>
-                      <td class="num">${fmtNum(ie0.equity)}</td>
-                      <td class="num">${fmtNum(ib4.equity)}</td>
-                      <td class="num"><strong>${fmtNum(ic.total_with_vault)}</strong></td>
-                      <td class="num ${clsSign(ic.return_pct)}">${fmtPct(ic.return_pct, 2, true)}</td>
-                      <td class="num mono">${fmtNum(ie0.slot_usdc, 0)} / ${fmtNum(ib4.slot_usdc, 0)}</td>
-                      <td class="num mono">${((ie0.drawdown_pct || 0) * 100).toFixed(1)}% / ${((ib4.drawdown_pct || 0) * 100).toFixed(1)}%</td>
-                      <td class="num">${ic.open_positions} / ${ic.trade_count}</td>
-                    </tr>`;
-                  })
-                  .join("")}
-              </tbody>
-            </table>
-          </div>`
+        ? renderInstancesComparisonBlock(allInst, tbLive.id, "pick")
         : "";
-      $("ov-tb-sub").textContent = `当前聚焦: ${tbLive.id || "twobook"} · 交易所: ${tbLive.exchange || "-"} · 标的: ${(tbLive.symbols || []).join(", ")} · 更新于 ${tbLive.updated_at || "--"}`;
+      $("ov-tb-sub").textContent = `当前聚焦: ${shortInstName(tbLive)} · ${tbLive.exchange || "-"} · 更新于 ${fmtTimeShort(tbLive.updated_at)}`;
       $("ov-tb-badges").innerHTML = `
-        <span class="pill pill-cyan">Preset: ${esc(tbLive.sizing_preset || "-")}</span>
-        ${allInst.length > 1 ? `<span class="pill pill-violet">共 ${allInst.length} 实例对照</span>` : ""}
-        ${tbLive.meta?.recovered_from_bak ? '<span class="pill pill-amber">已从 .bak 恢复读取</span>' : ""}
+        <span class="pill pill-cyan">${esc(tbLive.sizing_preset || "-")}${tbLive.b4_mo_roll ? " + MoRoll" : ""}</span>
+        ${allInst.length > 1 ? `<button class="btn btn-ghost btn-sm" id="btn-ov-goto-cmp">方案对比 (${allInst.length}) →</button>` : ""}
+        ${tbLive.meta?.recovered_from_bak ? '<span class="pill pill-amber">.bak 恢复</span>' : ""}
       `;
       $("ov-tb-body").innerHTML = `
         ${cmpHtml}
@@ -345,7 +537,7 @@
           <div class="kpi-card">
             <div class="kpi-label">总权益（含金库）</div>
             <div class="kpi-value">${fmtNum(c.total_with_vault)}</div>
-            <div class="kpi-sub ${clsSign(c.return_pct)}">${fmtPct(c.return_pct, 2, true)} vs 初始 ${fmtNum(c.starting_equity, 0)}</div>
+            <div class="kpi-sub ${clsSign(c.return_pct)}">${fmtPct(c.return_pct, 2, true)} vs ${fmtNum(c.starting_equity, 0)}</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">交易钱包 Wallet</div>
@@ -355,24 +547,27 @@
           <div class="kpi-card">
             <div class="kpi-label">实时浮盈 Unrealized</div>
             <div class="kpi-value ${clsSign(c.unrealized_pnl)}">${fmtSigned(c.unrealized_pnl)}</div>
-            <div class="kpi-sub">当前持仓 ${c.open_positions} 笔</div>
+            <div class="kpi-sub">持仓 ${c.open_positions} 笔</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">Vault 利润金库</div>
             <div class="kpi-value cyan">${fmtNum(c.vault_reserved)}</div>
-            <div class="kpi-sub">累计手续费 ${fmtNum(c.fees_paid)}</div>
+            <div class="kpi-sub">手续费 ${fmtNum(c.fees_paid)}</div>
           </div>
         </div>
         <div class="grid grid-2">
-          ${renderBookBrakeBox("Book A · E0（压缩突破 + 4H 吊灯）", e0, "cyan")}
-          ${renderBookBrakeBox("Book B · B4（DIR + 4H PB + D1CH）", b4, "violet")}
+          ${renderBookBrakeBox("Book A · E0（压缩突破 + 4H 吊灯）", e0, "cyan", tbLive.sizing_config)}
+          ${renderBookBrakeBox("Book B · B4（DIR + 4H PB + D1CH）", b4, "violet", tbLive.sizing_config)}
         </div>
       `;
-      $("ov-tb-body").querySelectorAll("[data-pick-inst]").forEach((tr) => {
-        tr.addEventListener("click", () => {
-          state.selectedInstanceId = tr.dataset.pickInst;
+      const gotoCmp = $("btn-ov-goto-cmp");
+      if (gotoCmp) gotoCmp.addEventListener("click", () => switchView("compare"));
+      $("ov-tb-body").querySelectorAll("[data-pick-inst]").forEach((el) => {
+        el.addEventListener("click", () => {
+          state.selectedInstanceId = el.dataset.pickInst;
           renderOverview();
           renderLive();
+          refreshOverviewEquity();
         });
       });
     } else {
@@ -406,9 +601,9 @@
 
     const notifyHtml = `
       <div class="proc-meta" style="margin-top:10px;">
-        <div class="proc-kv"><span>Webhook 配置</span><span class="pill ${notify.webhook_configured ? "pill-green" : ""}">${notify.webhook_configured ? "已配置" : "未配置"}</span></div>
+        <div class="proc-kv"><span>Webhook</span><span class="pill ${notify.webhook_configured ? "pill-green" : ""}">${notify.webhook_configured ? "已配置" : "未配置"}</span></div>
         <div class="proc-kv"><span>待重试告警</span><span class="mono ${notify.pending_alerts_count ? "warn" : ""}">${notify.pending_alerts_count || 0}</span></div>
-        <div class="proc-kv"><span>最近快照</span><span class="mono">${esc(notify.snapshot_time || "--")}</span></div>
+        <div class="proc-kv"><span>最近快照</span><span class="mono">${esc(fmtTimeShort(notify.snapshot_time))}</span></div>
         <div class="proc-kv"><span>告警历史</span><span class="mono">${notify.recent_alerts_count || 0} 条</span></div>
       </div>
     `;
@@ -420,30 +615,103 @@
     const envKeys = Object.keys(safeEnv);
     const envHtml = envKeys.length
       ? envKeys
-          .map(
-            (k) => `<div class="proc-kv"><span>${esc(k)}</span><span class="mono">${esc(safeEnv[k])}</span></div>`
-          )
+          .map((k) => `<div class="proc-kv"><span>${esc(k)}</span><span class="mono">${esc(safeEnv[k])}</span></div>`)
           .join("")
       : `<div class="dim">未检测到 config/.env（只读观测与本地回测无需密钥）</div>`;
 
     $("ov-config-body").innerHTML = `
       <div class="proc-meta" style="margin-bottom:10px;">
-        <div class="proc-kv"><span>.env 配置文件</span><span class="pill ${cfg.env_exists ? "pill-green" : ""}">${cfg.env_exists ? "存在" : "未创建"}</span></div>
-        <div class="proc-kv"><span>回测数据集</span><span class="mono">${st.counts?.backtest_runs || 0} 组</span></div>
-        <div class="proc-kv"><span>本地 K 线缓存</span><span class="mono">${st.counts?.kline_files || 0} 文件</span></div>
-        <div class="proc-kv"><span>运行日志文件</span><span class="mono">${st.counts?.log_files || 0} 文件</span></div>
+        <div class="proc-kv"><span>.env 配置</span><span class="pill ${cfg.env_exists ? "pill-green" : ""}">${cfg.env_exists ? "存在" : "未创建"}</span></div>
+        <div class="proc-kv"><span>运行实例</span><span class="mono">${allInst.length} 套</span></div>
+        <div class="proc-kv"><span>日志文件</span><span class="mono">${st.counts?.log_files || 0} 份</span></div>
+        <div class="proc-kv"><span>回测 / K线</span><span class="mono">${st.counts?.backtest_runs || 0} / ${st.counts?.kline_files || 0}</span></div>
       </div>
       <div class="proc-meta">${envHtml}</div>
     `;
 
-    // Quick Backtests Preview
-    renderOverviewRuns();
+    if (state.showBacktests) renderOverviewRuns();
   }
 
-  function renderBookBrakeBox(title, b, accent) {
+  function renderInstancesComparisonBlock(allInst, activeId, clickMode) {
+    const attr = clickMode === "goto-live" ? "data-goto-live" : "data-pick-inst";
+    const tableHtml = `
+      <div class="table-wrap desktop-table" style="margin-bottom:12px;">
+        <table>
+          <thead>
+            <tr>
+              <th>方案 / 实例</th><th>交易所</th><th>策略 Preset</th>
+              <th class="num">E0 权益</th><th class="num">B4 权益</th><th class="num">总权益(含金库)</th>
+              <th class="num">收益率</th><th class="num">Slot(E0/B4)</th>
+              <th class="num">回撤(E0/B4)</th><th class="num">持仓 / 成交</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${allInst
+              .map((inst) => {
+                const ic = inst.combined;
+                const ie0 = inst.e0;
+                const ib4 = inst.b4;
+                const activeCls = activeId && inst.id === activeId ? "selected" : "";
+                const presetTxt = `${inst.sizing_preset || "-"}${inst.b4_mo_roll ? " +Mo" : ""}`;
+                return `
+                <tr class="clickable ${activeCls}" ${attr}="${esc(inst.id)}">
+                  <td class="mono"><strong>${esc(shortInstName(inst))}</strong></td>
+                  <td><span class="pill ${String(inst.exchange || "").startsWith("paper") ? "pill-violet" : "pill-cyan"}">${esc(inst.exchange || "-")}</span></td>
+                  <td><span class="pill">${esc(presetTxt)}</span></td>
+                  <td class="num">${fmtNum(ie0.equity)}</td>
+                  <td class="num">${fmtNum(ib4.equity)}</td>
+                  <td class="num"><strong>${fmtNum(ic.total_with_vault)}</strong></td>
+                  <td class="num ${clsSign(ic.return_pct)}">${fmtPct(ic.return_pct, 2, true)}</td>
+                  <td class="num mono">${fmtNum(ie0.slot_usdc, 0)} / ${fmtNum(ib4.slot_usdc, 0)}</td>
+                  <td class="num mono">${((ie0.drawdown_pct || 0) * 100).toFixed(1)}% / ${((ib4.drawdown_pct || 0) * 100).toFixed(1)}%</td>
+                  <td class="num">${ic.open_positions} / ${ic.trade_count}</td>
+                </tr>`;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    const cardsHtml = `
+      <div class="m-card-list" style="margin-bottom:12px;">
+        ${allInst
+          .map((inst) => {
+            const ic = inst.combined;
+            const ie0 = inst.e0;
+            const ib4 = inst.b4;
+            const activeCls = activeId && inst.id === activeId ? "selected" : "";
+            const presetTxt = `${inst.sizing_preset || "-"}${inst.b4_mo_roll ? "+Mo" : ""}`;
+            return `
+            <div class="m-card clickable ${activeCls}" ${attr}="${esc(inst.id)}">
+              <div class="m-card-row">
+                <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                  <strong class="mono">${esc(shortInstName(inst))}</strong>
+                  <span class="pill ${String(inst.exchange || "").startsWith("paper") ? "pill-violet" : "pill-cyan"}">${esc(presetTxt)}</span>
+                </div>
+                <strong class="mono ${clsSign(ic.return_pct)}">${fmtPct(ic.return_pct, 2, true)}</strong>
+              </div>
+              <div class="m-card-grid">
+                <div class="m-kv"><span>总权益</span><span>${fmtNum(ic.total_with_vault)}</span></div>
+                <div class="m-kv"><span>持仓/成交</span><span>${ic.open_positions} / ${ic.trade_count}</span></div>
+                <div class="m-kv"><span>E0 / B4</span><span>${fmtNum(ie0.equity, 0)} / ${fmtNum(ib4.equity, 0)}</span></div>
+                <div class="m-kv"><span>回撤</span><span>${((ie0.drawdown_pct || 0) * 100).toFixed(1)}% / ${((ib4.drawdown_pct || 0) * 100).toFixed(1)}%</span></div>
+              </div>
+            </div>`;
+          })
+          .join("")}
+      </div>
+    `;
+    return tableHtml + cardsHtml;
+  }
+
+  function renderBookBrakeBox(title, b, accent, sizingCfg) {
     const ddPct = (b.drawdown_pct || 0) * 100;
-    const fillW = Math.min(100, (ddPct / 30) * 100);
-    const fillCls = ddPct >= 25 ? "danger" : ddPct >= 15 ? "warn" : "";
+    const t1 = Number(sizingCfg?.brake_t1_dd || 0.15) * 100;
+    const t2 = Number(sizingCfg?.brake_t2_dd || 0.25) * 100;
+    const scaleMax = Math.max(t2 * 1.2, 24);
+    const fillW = Math.min(100, (ddPct / scaleMax) * 100);
+    const fillCls = ddPct >= t2 ? "danger" : ddPct >= t1 ? "warn" : "";
     const brakeCls = b.brake_mult < 0.5 ? "pill-red" : b.brake_mult < 1 ? "pill-amber" : "pill-green";
     return `
       <div class="kpi-card">
@@ -453,60 +721,307 @@
         </div>
         <div class="proc-meta">
           <div class="proc-kv"><span>Equity</span><span class="mono">${fmtNum(b.equity)}</span></div>
-          <div class="proc-kv"><span>Slot 预算</span><span class="mono">${fmtNum(b.slot_usdc, 0)}</span></div>
-          <div class="proc-kv"><span>当前回撤</span><span class="mono ${ddPct >= 15 ? "warn" : ""}">${ddPct.toFixed(2)}%</span></div>
-          <div class="proc-kv"><span>胜率 / 笔数</span><span class="mono">${fmtPct(b.win_rate, 1)} (${b.trade_count})</span></div>
+          <div class="proc-kv"><span>Slot</span><span class="mono">${fmtNum(b.slot_usdc, 0)}</span></div>
+          <div class="proc-kv"><span>回撤</span><span class="mono ${ddPct >= t2 ? "neg" : ddPct >= t1 ? "warn" : ""}">${ddPct.toFixed(2)}%</span></div>
+          <div class="proc-kv"><span>胜率</span><span class="mono">${fmtPct(b.win_rate, 1)} (${b.trade_count})</span></div>
         </div>
         <div class="brake-track"><div class="brake-fill ${fillCls}" style="width:${fillW.toFixed(1)}%"></div></div>
       </div>
     `;
   }
 
-  function renderOverviewRuns() {
-    if (!state.backtests.length) {
-      $("ov-runs-body").innerHTML = `<div class="empty-state"><strong>暂无回测结果</strong></div>`;
+  // ---------------- Render Multi-Scheme Compare View ----------------
+
+  function renderCompareView() {
+    const allInst = getTwobookInstances().filter((x) => x && x.available && x.combined);
+
+    // Sync dropdown filters for scheme selection
+    syncSchemeSelect("cmp-pos-scheme-filter", allInst);
+    syncSchemeSelect("cmp-hist-scheme-filter", allInst);
+
+    // Performance Summary Block
+    if (!allInst.length) {
+      $("cmp-summary-body").innerHTML = `
+        <div class="empty-state">
+          <strong>暂无运行中的双账本方案</strong>
+          当本地或 VPS 启动 <code>bot.twobook_daemon</code> 后，所有方案的曲线、持仓与历史平仓将自动汇总于此。
+        </div>`;
+    } else {
+      $("cmp-summary-body").innerHTML = renderInstancesComparisonBlock(allInst, null, "goto-live");
+      $("cmp-summary-body").querySelectorAll("[data-goto-live]").forEach((el) => {
+        el.addEventListener("click", () => {
+          state.selectedInstanceId = el.dataset.gotoLive;
+          renderLive();
+          switchView("live");
+        });
+      });
+    }
+
+    if (state.activeView === "compare") {
+      renderCompareChart();
+    }
+    renderComparePositions(allInst);
+    renderCompareHistory(allInst);
+  }
+
+  function syncSchemeSelect(selectId, allInst) {
+    const sel = $(selectId);
+    if (!sel) return;
+    const prev = sel.value || "all";
+    sel.innerHTML =
+      `<option value="all">全部方案 (${allInst.length})</option>` +
+      allInst.map((i) => `<option value="${esc(i.id)}">${esc(shortInstName(i))}</option>`).join("");
+    sel.value = allInst.some((i) => i.id === prev) ? prev : "all";
+  }
+
+  function renderCompareChart() {
+    const allInst = getTwobookInstances().filter((x) => x && x.available && x.combined);
+    const toggleBox = $("cmp-scheme-toggles");
+    const canvas = $("canvas-schemes-equity");
+    if (!toggleBox || !canvas) return;
+
+    if (!allInst.length) {
+      toggleBox.innerHTML = "";
+      window.AGYCharts.drawEmpty(canvas, "暂无方案净值曲线");
       return;
     }
-    const top = state.backtests.slice(0, 6);
-    $("ov-runs-body").innerHTML = `
-      <table>
-        <thead>
-          <tr>
-            <th>Run ID</th>
-            <th>策略</th>
-            <th>标的</th>
-            <th class="num">净收益</th>
-            <th class="num">收益率</th>
-            <th class="num">PF</th>
-            <th class="num">最大回撤</th>
-            <th class="num">交易数</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${top
-            .map(
-              (r) => `
-            <tr class="clickable" data-open-run="${esc(r.id)}">
-              <td class="mono">${esc(r.id)}</td>
-              <td><span class="pill ${r.kind === "twobook" ? "pill-cyan" : "pill-violet"}">${esc(r.rules)}</span></td>
-              <td class="dim">${esc((r.symbols || []).join(", "))}</td>
-              <td class="num ${clsSign(r.net_pnl)}">${fmtSigned(r.net_pnl)}</td>
-              <td class="num ${clsSign(r.return_pct)}">${fmtPct(r.return_pct, 2, true)}</td>
-              <td class="num">${r.profit_factor_infinite ? "∞" : fmtNum(r.profit_factor, 2)}</td>
-              <td class="num neg">${r.max_drawdown_pct != null ? fmtPct(-Math.abs(r.max_drawdown_pct), 2) : "--"}</td>
-              <td class="num">${r.trades}</td>
-            </tr>`
-            )
-            .join("")}
-        </tbody>
-      </table>
-    `;
-    $("ov-runs-body").querySelectorAll("[data-open-run]").forEach((tr) => {
-      tr.addEventListener("click", () => {
-        switchView("backtests");
-        selectBacktestRun(tr.dataset.openRun);
+
+    toggleBox.innerHTML = allInst
+      .map((inst, idx) => {
+        const color = window.AGYCharts.PALETTE[idx % window.AGYCharts.PALETTE.length];
+        const off = state.cmpHiddenSchemes.has(inst.id);
+        const retTxt = fmtPct(inst.combined?.return_pct, 2, true);
+        return `
+          <button class="scheme-toggle ${off ? "off" : ""}" data-toggle-scheme="${esc(inst.id)}">
+            <span class="scheme-dot" style="background:${color};"></span>
+            <span>${esc(shortInstName(inst))}</span>
+            <span class="${clsSign(inst.combined?.return_pct)}">${retTxt}</span>
+          </button>`;
+      })
+      .join("");
+
+    toggleBox.querySelectorAll("[data-toggle-scheme]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.toggleScheme;
+        if (state.cmpHiddenSchemes.has(id)) state.cmpHiddenSchemes.delete(id);
+        else state.cmpHiddenSchemes.add(id);
+        renderCompareChart();
       });
     });
+
+    const isPct = state.cmpChartMode === "ret";
+    const series = [];
+    allInst.forEach((inst, idx) => {
+      if (state.cmpHiddenSchemes.has(inst.id)) return;
+      const eqObj = state.cmpEquityMap[inst.id];
+      const pts = eqObj?.points || [];
+      if (!pts.length) return;
+      const color = window.AGYCharts.PALETTE[idx % window.AGYCharts.PALETTE.length];
+      series.push({
+        name: shortInstName(inst),
+        color,
+        points: pts.map((p) => ({
+          ms: p.ms,
+          t: p.t,
+          y: isPct ? p.ret_pct : p.total_eq,
+          raw: p,
+        })),
+      });
+    });
+
+    if (!series.length) {
+      window.AGYCharts.drawEmpty(canvas, "请至少勾选一个方案或等待净值加载…");
+      return;
+    }
+
+    window.AGYCharts.drawLineChart(canvas, series, {
+      isPct,
+      zeroLine: isPct,
+      endDots: true,
+      onHover: (hits) => {
+        if (!hits || !hits.length) {
+          $("cmp-eq-hover-info").textContent = "滑动或悬停查看各方案数值";
+          return;
+        }
+        const tStr = fmtTimeShort(hits[0].point.t);
+        const parts = hits.map((h) => `${h.name} ${isPct ? fmtPct(h.point.y, 2, true) : fmtNum(h.point.y, 0)}`);
+        $("cmp-eq-hover-info").textContent = `${tStr} | ${parts.join(" · ")}`;
+      },
+    });
+  }
+
+  function renderComparePositions(allInst) {
+    const sf = $("cmp-pos-scheme-filter")?.value || "all";
+    const bf = $("cmp-pos-book-filter")?.value || "all";
+    const rows = [];
+    for (const inst of allInst) {
+      if (sf !== "all" && inst.id !== sf) continue;
+      for (const p of inst.e0?.positions || []) {
+        if (bf === "all" || bf === "E0") rows.push({ ...p, book: "E0", schemeId: inst.id, schemeName: shortInstName(inst) });
+      }
+      for (const p of inst.b4?.positions || []) {
+        if (bf === "all" || bf === "B4") rows.push({ ...p, book: "B4", schemeId: inst.id, schemeName: shortInstName(inst) });
+      }
+    }
+
+    $("cmp-pos-sub").textContent = `当前共 ${rows.length} 笔持仓（跨 ${allInst.length} 套方案）`;
+    if (!rows.length) {
+      $("cmp-positions-body").innerHTML = `<div class="dim">各方案当前均为空仓</div>`;
+      return;
+    }
+
+    const tableHtml = `
+      <div class="table-wrap desktop-table">
+        <table>
+          <thead>
+            <tr>
+              <th>方案</th><th>账本</th><th>标的</th><th>方向</th>
+              <th class="num">数量</th><th class="num">入场价</th><th class="num">Mark 价</th>
+              <th class="num">当前 SL</th><th>阶段</th><th class="num">浮盈</th><th class="num">R 倍数</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows
+              .map(
+                (p) => `
+              <tr>
+                <td class="mono">${esc(p.schemeName)}</td>
+                <td><span class="pill ${p.book === "E0" ? "pill-cyan" : "pill-violet"}">${esc(p.tranche || p.book)}</span></td>
+                <td class="mono">${esc(p.symbol)}</td>
+                <td><span class="pill ${p.side === "long" ? "pill-green" : "pill-red"}">${esc(p.side.toUpperCase())}</span></td>
+                <td class="num">${fmtNum(p.qty, 4)}</td>
+                <td class="num">${fmtNum(p.entry, 2)}</td>
+                <td class="num">${fmtNum(p.mark, 2)}</td>
+                <td class="num warn">${fmtNum(p.sl, 2)}</td>
+                <td class="mono dim">${esc(p.trail_stage)}</td>
+                <td class="num ${clsSign(p.unrealized_pnl)}">${fmtSigned(p.unrealized_pnl)}</td>
+                <td class="num ${clsSign(p.r_multiple)}">${p.r_multiple != null ? fmtSigned(p.r_multiple, 2) + "R" : "--"}</td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    const cardsHtml = `
+      <div class="m-card-list">
+        ${rows
+          .map(
+            (p) => `
+          <div class="m-card">
+            <div class="m-card-row">
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span class="pill ${p.book === "E0" ? "pill-cyan" : "pill-violet"}">${esc(p.tranche || p.book)}</span>
+                <strong class="mono">${esc(p.symbol)}</strong>
+                <span class="pill ${p.side === "long" ? "pill-green" : "pill-red"}">${esc(p.side.toUpperCase())}</span>
+              </div>
+              <strong class="mono ${clsSign(p.unrealized_pnl)}">${fmtSigned(p.unrealized_pnl)} ${p.r_multiple != null ? `(${fmtSigned(p.r_multiple, 1)}R)` : ""}</strong>
+            </div>
+            <div class="m-card-grid">
+              <div class="m-kv"><span>方案</span><span>${esc(p.schemeName)}</span></div>
+              <div class="m-kv"><span>数量</span><span>${fmtNum(p.qty, 4)}</span></div>
+              <div class="m-kv"><span>入场价</span><span>${fmtNum(p.entry, 2)}</span></div>
+              <div class="m-kv"><span>Mark</span><span>${fmtNum(p.mark, 2)}</span></div>
+              <div class="m-kv"><span>止损 SL</span><span class="warn">${fmtNum(p.sl, 2)}</span></div>
+              <div class="m-kv"><span>阶段</span><span class="dim">${esc(p.trail_stage)}</span></div>
+            </div>
+          </div>`
+          )
+          .join("")}
+      </div>
+    `;
+    $("cmp-positions-body").innerHTML = tableHtml + cardsHtml;
+  }
+
+  function renderCompareHistory(allInst) {
+    const sf = $("cmp-hist-scheme-filter")?.value || "all";
+    const bf = $("cmp-hist-book-filter")?.value || "all";
+    const pf = $("cmp-hist-pnl-filter")?.value || "all";
+    const q = ($("cmp-hist-search")?.value || "").trim().toLowerCase();
+
+    const merged = [];
+    for (const inst of allInst) {
+      if (sf !== "all" && inst.id !== sf) continue;
+      for (const t of inst.trades || []) {
+        const bk = String(t.book || "").toUpperCase();
+        if (bf !== "all" && bk !== bf) continue;
+        const pnl = Number(t.net_pnl || 0);
+        if (pf === "win" && pnl <= 0) continue;
+        if (pf === "loss" && pnl >= 0) continue;
+        if (q && !`${t.symbol || ""} ${t.tranche || ""} ${t.reason || ""} ${t.side || ""} ${inst.id}`.toLowerCase().includes(q)) continue;
+        merged.push({ ...t, schemeId: inst.id, schemeName: shortInstName(inst) });
+      }
+    }
+    merged.sort((a, b) => String(b.time || b.closed_at || "").localeCompare(String(a.time || a.closed_at || "")));
+
+    $("cmp-hist-sub").textContent = `共匹配 ${merged.length} 笔历史平仓`;
+    if (!merged.length) {
+      $("cmp-history-body").innerHTML = `<div class="dim">暂无历史平仓记录</div>`;
+      return;
+    }
+
+    const slice = merged.slice(0, 200);
+    const tableHtml = `
+      <div class="table-wrap desktop-table">
+        <table>
+          <thead>
+            <tr>
+              <th>时间</th><th>方案</th><th>账本</th><th>标的</th><th>方向</th>
+              <th class="num">入场</th><th class="num">出场</th><th class="num">数量</th>
+              <th>退出原因</th><th class="num">净盈亏</th><th class="num">平仓后钱包</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${slice
+              .map(
+                (t) => `
+              <tr>
+                <td class="mono dim">${esc(fmtTimeShort(t.time || t.closed_at))}</td>
+                <td class="mono">${esc(t.schemeName)}</td>
+                <td><span class="pill ${t.book === "E0" ? "pill-cyan" : "pill-violet"}">${esc(t.tranche || t.book || "-")}</span></td>
+                <td class="mono">${esc(t.symbol)}</td>
+                <td><span class="pill ${t.side === "long" ? "pill-green" : "pill-red"}">${esc((t.side || "").toUpperCase())}</span></td>
+                <td class="num">${fmtNum(t.entry_px, 2)}</td>
+                <td class="num">${fmtNum(t.exit_px, 2)}</td>
+                <td class="num">${fmtNum(t.qty, 4)}</td>
+                <td class="dim">${esc(t.reason || "--")}</td>
+                <td class="num ${clsSign(t.net_pnl)}">${fmtSigned(t.net_pnl)}</td>
+                <td class="num">${fmtNum(t.wallet_after, 2)}</td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    const cardsHtml = `
+      <div class="m-card-list">
+        ${slice
+          .map(
+            (t) => `
+          <div class="m-card">
+            <div class="m-card-row">
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span class="pill ${t.book === "E0" ? "pill-cyan" : "pill-violet"}">${esc(t.tranche || t.book || "-")}</span>
+                <strong class="mono">${esc(t.symbol)}</strong>
+                <span class="pill ${t.side === "long" ? "pill-green" : "pill-red"}">${esc((t.side || "").toUpperCase())}</span>
+              </div>
+              <strong class="mono ${clsSign(t.net_pnl)}">${fmtSigned(t.net_pnl)}</strong>
+            </div>
+            <div class="m-card-grid">
+              <div class="m-kv"><span>方案</span><span>${esc(t.schemeName)}</span></div>
+              <div class="m-kv"><span>时间</span><span>${esc(fmtTimeShort(t.time || t.closed_at))}</span></div>
+              <div class="m-kv"><span>进→出</span><span>${fmtNum(t.entry_px, 2)} → ${fmtNum(t.exit_px, 2)}</span></div>
+              <div class="m-kv"><span>原因</span><span>${esc(t.reason || "--")}</span></div>
+            </div>
+          </div>`
+          )
+          .join("")}
+      </div>
+    `;
+    $("cmp-history-body").innerHTML = tableHtml + cardsHtml;
   }
 
   // ---------------- Render Live View ----------------
@@ -517,14 +1032,15 @@
 
     const allInst = getTwobookInstances();
     const tb = getActiveTwobook();
+    const wrap = $("live-instance-wrap");
     const sw = $("live-instance-switcher");
-    if (sw) {
+    if (wrap && sw) {
       if (allInst.length > 1) {
-        sw.style.display = "inline-flex";
+        wrap.style.display = "block";
         sw.innerHTML = allInst
           .map(
             (inst) =>
-              `<button class="chip ${tb && inst.id === tb.id ? "active" : ""}" data-live-inst="${esc(inst.id)}">${esc(instanceLabel(inst))}</button>`
+              `<button class="chip ${tb && inst.id === tb.id ? "active" : ""}" data-live-inst="${esc(inst.id)}">${esc(instanceChipLabel(inst))}</button>`
           )
           .join("");
         sw.querySelectorAll("[data-live-inst]").forEach((btn) => {
@@ -532,10 +1048,11 @@
             state.selectedInstanceId = btn.dataset.liveInst;
             renderLive();
             renderOverview();
+            refreshOverviewEquity();
           });
         });
       } else {
-        sw.style.display = "none";
+        wrap.style.display = "none";
       }
     }
 
@@ -552,8 +1069,8 @@
       $("live-trades-table").innerHTML = `<div class="dim">暂无成交记录</div>`;
     } else {
       $("live-books-cards").innerHTML =
-        renderBookBrakeBox("Book A · E0", tb.e0, "cyan") +
-        renderBookBrakeBox("Book B · B4", tb.b4, "violet");
+        renderBookBrakeBox("Book A · E0", tb.e0, "cyan", tb.sizing_config) +
+        renderBookBrakeBox("Book B · B4", tb.b4, "violet", tb.sizing_config);
 
       const marks = tb.marks || {};
       $("live-marks-bar").innerHTML = Object.entries(marks)
@@ -566,42 +1083,69 @@
       ];
       $("live-positions-table").innerHTML = allPos.length
         ? `
-          <table>
-            <thead>
-              <tr>
-                <th>账本</th><th>标的</th><th>方向</th><th class="num">数量</th>
-                <th class="num">入场价</th><th class="num">Mark 价</th>
-                <th class="num">当前止损 SL</th><th>追踪阶段</th>
-                <th class="num">浮盈 PnL</th><th class="num">R 倍数</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${allPos
-                .map(
-                  (p) => `
+          <div class="table-wrap desktop-table">
+            <table>
+              <thead>
                 <tr>
-                  <td><span class="pill ${p.book === "E0" ? "pill-cyan" : "pill-violet"}">${p.book}</span></td>
-                  <td class="mono">${esc(p.symbol)}</td>
-                  <td><span class="pill ${p.side === "long" ? "pill-green" : "pill-red"}">${esc(p.side.toUpperCase())}</span></td>
-                  <td class="num">${fmtNum(p.qty, 4)}</td>
-                  <td class="num">${fmtNum(p.entry, 2)}</td>
-                  <td class="num">${fmtNum(p.mark, 2)}</td>
-                  <td class="num warn">${fmtNum(p.sl, 2)}</td>
-                  <td class="mono dim">${esc(p.trail_stage)}</td>
-                  <td class="num ${clsSign(p.unrealized_pnl)}">${fmtSigned(p.unrealized_pnl)}</td>
-                  <td class="num ${clsSign(p.r_multiple)}">${p.r_multiple != null ? fmtSigned(p.r_multiple, 2) + "R" : "--"}</td>
-                </tr>`
-                )
-                .join("")}
-            </tbody>
-          </table>`
+                  <th>账本</th><th>标的</th><th>方向</th><th class="num">数量</th>
+                  <th class="num">入场价</th><th class="num">Mark 价</th>
+                  <th class="num">当前止损 SL</th><th>追踪阶段</th>
+                  <th class="num">浮盈 PnL</th><th class="num">R 倍数</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${allPos
+                  .map(
+                    (p) => `
+                  <tr>
+                    <td><span class="pill ${p.book === "E0" ? "pill-cyan" : "pill-violet"}">${esc(p.tranche || p.book)}</span></td>
+                    <td class="mono">${esc(p.symbol)}</td>
+                    <td><span class="pill ${p.side === "long" ? "pill-green" : "pill-red"}">${esc(p.side.toUpperCase())}</span></td>
+                    <td class="num">${fmtNum(p.qty, 4)}</td>
+                    <td class="num">${fmtNum(p.entry, 2)}</td>
+                    <td class="num">${fmtNum(p.mark, 2)}</td>
+                    <td class="num warn">${fmtNum(p.sl, 2)}</td>
+                    <td class="mono dim">${esc(p.trail_stage)}</td>
+                    <td class="num ${clsSign(p.unrealized_pnl)}">${fmtSigned(p.unrealized_pnl)}</td>
+                    <td class="num ${clsSign(p.r_multiple)}">${p.r_multiple != null ? fmtSigned(p.r_multiple, 2) + "R" : "--"}</td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+          <div class="m-card-list">
+            ${allPos
+              .map(
+                (p) => `
+              <div class="m-card">
+                <div class="m-card-row">
+                  <div style="display:flex;align-items:center;gap:6px;">
+                    <span class="pill ${p.book === "E0" ? "pill-cyan" : "pill-violet"}">${esc(p.tranche || p.book)}</span>
+                    <strong class="mono">${esc(p.symbol)}</strong>
+                    <span class="pill ${p.side === "long" ? "pill-green" : "pill-red"}">${esc(p.side.toUpperCase())}</span>
+                  </div>
+                  <strong class="mono ${clsSign(p.unrealized_pnl)}">${fmtSigned(p.unrealized_pnl)}</strong>
+                </div>
+                <div class="m-card-grid">
+                  <div class="m-kv"><span>数量</span><span>${fmtNum(p.qty, 4)}</span></div>
+                  <div class="m-kv"><span>R 倍数</span><span class="${clsSign(p.r_multiple)}">${p.r_multiple != null ? fmtSigned(p.r_multiple, 2) + "R" : "--"}</span></div>
+                  <div class="m-kv"><span>入场价</span><span>${fmtNum(p.entry, 2)}</span></div>
+                  <div class="m-kv"><span>Mark</span><span>${fmtNum(p.mark, 2)}</span></div>
+                  <div class="m-kv"><span>止损 SL</span><span class="warn">${fmtNum(p.sl, 2)}</span></div>
+                  <div class="m-kv"><span>阶段</span><span class="dim">${esc(p.trail_stage)}</span></div>
+                </div>
+              </div>`
+              )
+              .join("")}
+          </div>`
         : `<div class="dim">当前空仓（E0 与 B4 均无持仓）</div>`;
 
       const pend = tb.e0.pending || [];
       $("live-pending-table").innerHTML = pend.length
         ? `
           <table>
-            <thead><tr><th>标的</th><th>方向</th><th class="num">触发价</th><th class="num">止损</th><th class="num">数量</th><th>创建 / 过期时间</th></tr></thead>
+            <thead><tr><th>标的</th><th>方向</th><th class="num">触发价</th><th class="num">止损</th><th class="num">数量</th><th>过期时间</th></tr></thead>
             <tbody>
               ${pend
                 .map(
@@ -623,10 +1167,10 @@
       const cds = tb.b4.cooldowns || [];
       $("live-cooldowns-box").innerHTML = `
         <div class="proc-meta" style="margin-bottom:10px;">
-          <div class="proc-kv"><span>E0 最新 1H</span><span class="mono">${fmtMs(tb.e0.last_1h_close_ms)}</span></div>
-          <div class="proc-kv"><span>B4 最新 1H</span><span class="mono">${fmtMs(tb.b4.last_1h_close_ms)}</span></div>
-          <div class="proc-kv"><span>B4 最新 4H</span><span class="mono">${fmtMs(tb.b4.last_4h_close_ms)}</span></div>
-          <div class="proc-kv"><span>B4 最新 1D</span><span class="mono">${fmtMs(tb.b4.last_1d_close_ms)}</span></div>
+          <div class="proc-kv"><span>E0 1H</span><span class="mono">${fmtMs(tb.e0.last_1h_close_ms)}</span></div>
+          <div class="proc-kv"><span>B4 1H</span><span class="mono">${fmtMs(tb.b4.last_1h_close_ms)}</span></div>
+          <div class="proc-kv"><span>B4 4H</span><span class="mono">${fmtMs(tb.b4.last_4h_close_ms)}</span></div>
+          <div class="proc-kv"><span>B4 1D</span><span class="mono">${fmtMs(tb.b4.last_1d_close_ms)}</span></div>
         </div>
         ${
           cds.length
@@ -646,7 +1190,7 @@
       renderLiveTrades();
     }
 
-    // Legacy 21.2 pane (only show tab when runtime/state.json actually exists)
+    // Legacy 21.2 pane (only show tab when runtime/state.json exists)
     const leg = live.legacy;
     const hasLegacy = Boolean(leg && leg.available && leg.state);
     const legacyTabBtn = document.querySelector('#view-live .subtab[data-live-tab="legacy"]');
@@ -654,10 +1198,8 @@
     if (legacyTabBtn) legacyTabBtn.style.display = hasLegacy ? "" : "none";
     if (liveSubtabs) liveSubtabs.style.display = hasLegacy ? "" : "none";
     if (!hasLegacy) {
-      $("live-twobook-pane").hidden = false;
-      $("live-legacy-pane").hidden = true;
-    }
-    if (!hasLegacy) {
+      $("live-twobook-pane").style.display = "block";
+      $("live-legacy-pane").style.display = "none";
       $("live-legacy-body").innerHTML = "";
     } else {
       const s = leg.state;
@@ -693,34 +1235,59 @@
     });
     $("live-trades-table").innerHTML = filtered.length
       ? `
-        <table>
-          <thead>
-            <tr>
-              <th>时间</th><th>账本</th><th>标的</th><th>方向</th>
-              <th class="num">入场</th><th class="num">出场</th><th class="num">数量</th>
-              <th>退出原因</th><th class="num">净盈亏</th><th class="num">平仓后钱包</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${filtered
-              .map(
-                (t) => `
+        <div class="table-wrap desktop-table">
+          <table>
+            <thead>
               <tr>
-                <td class="mono dim">${esc(t.time || t.closed_at || "--")}</td>
-                <td><span class="pill ${t.book === "E0" ? "pill-cyan" : "pill-violet"}">${esc(t.book || "-")}</span></td>
-                <td class="mono">${esc(t.symbol)}</td>
-                <td><span class="pill ${t.side === "long" ? "pill-green" : "pill-red"}">${esc(t.side || "")}</span></td>
-                <td class="num">${fmtNum(t.entry_px, 2)}</td>
-                <td class="num">${fmtNum(t.exit_px, 2)}</td>
-                <td class="num">${fmtNum(t.qty, 4)}</td>
-                <td class="dim">${esc(t.reason || "--")}</td>
-                <td class="num ${clsSign(t.net_pnl)}">${fmtSigned(t.net_pnl)}</td>
-                <td class="num">${fmtNum(t.wallet_after, 2)}</td>
-              </tr>`
-              )
-              .join("")}
-          </tbody>
-        </table>`
+                <th>时间</th><th>账本</th><th>标的</th><th>方向</th>
+                <th class="num">入场</th><th class="num">出场</th><th class="num">数量</th>
+                <th>退出原因</th><th class="num">净盈亏</th><th class="num">平仓后钱包</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${filtered
+                .map(
+                  (t) => `
+                <tr>
+                  <td class="mono dim">${esc(fmtTimeShort(t.time || t.closed_at))}</td>
+                  <td><span class="pill ${t.book === "E0" ? "pill-cyan" : "pill-violet"}">${esc(t.tranche || t.book || "-")}</span></td>
+                  <td class="mono">${esc(t.symbol)}</td>
+                  <td><span class="pill ${t.side === "long" ? "pill-green" : "pill-red"}">${esc((t.side || "").toUpperCase())}</span></td>
+                  <td class="num">${fmtNum(t.entry_px, 2)}</td>
+                  <td class="num">${fmtNum(t.exit_px, 2)}</td>
+                  <td class="num">${fmtNum(t.qty, 4)}</td>
+                  <td class="dim">${esc(t.reason || "--")}</td>
+                  <td class="num ${clsSign(t.net_pnl)}">${fmtSigned(t.net_pnl)}</td>
+                  <td class="num">${fmtNum(t.wallet_after, 2)}</td>
+                </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+        <div class="m-card-list">
+          ${filtered
+            .map(
+              (t) => `
+            <div class="m-card">
+              <div class="m-card-row">
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <span class="pill ${t.book === "E0" ? "pill-cyan" : "pill-violet"}">${esc(t.tranche || t.book || "-")}</span>
+                  <strong class="mono">${esc(t.symbol)}</strong>
+                  <span class="pill ${t.side === "long" ? "pill-green" : "pill-red"}">${esc((t.side || "").toUpperCase())}</span>
+                </div>
+                <strong class="mono ${clsSign(t.net_pnl)}">${fmtSigned(t.net_pnl)}</strong>
+              </div>
+              <div class="m-card-grid">
+                <div class="m-kv"><span>时间</span><span>${esc(fmtTimeShort(t.time || t.closed_at))}</span></div>
+                <div class="m-kv"><span>原因</span><span>${esc(t.reason || "--")}</span></div>
+                <div class="m-kv"><span>进→出</span><span>${fmtNum(t.entry_px, 2)} → ${fmtNum(t.exit_px, 2)}</span></div>
+                <div class="m-kv"><span>钱包</span><span>${fmtNum(t.wallet_after, 2)}</span></div>
+              </div>
+            </div>`
+            )
+            .join("")}
+        </div>`
       : `<div class="dim">暂无匹配的成交流水</div>`;
   }
 
@@ -735,10 +1302,9 @@
       state.logFile = "";
       if (state.activeView === "logs") {
         $("log-viewport").innerHTML = `
-          <div class="empty-state" style="margin:24px;">
+          <div class="empty-state" style="margin:20px;">
             <strong>runtime/ 目录暂无日志文件</strong>
-            启动只读观察循环后会自动生成 <code>runtime/observe.log</code>，届时可在此实时流式追踪：
-            <br /><code>python3 -m bot.observe --cycles 10</code>
+            启动只读观察循环后会自动生成 <code>runtime/observe.log</code>。
           </div>`;
       }
       return;
@@ -768,17 +1334,18 @@
       }
       state.logEntries = data.entries || [];
       $("log-meta-bar").innerHTML = `
-        <span>文件: <strong class="mono">${esc(data.file)}</strong> (${fmtBytes(data.size)})${data.truncated_head ? " · 大文件已截取尾部 2MB" : ""}</span>
-        <span class="mono">显示 ${state.logEntries.length} / 匹配 ${data.matched_lines} / 共 ${data.total_lines} 行</span>
+        <span><strong class="mono">${esc(data.file)}</strong> (${fmtBytes(data.size)})${data.truncated_head ? " · 尾部2MB" : ""}</span>
+        <span class="mono">${state.logEntries.length} / ${data.matched_lines} / ${data.total_lines} 行</span>
       `;
       renderLogEntries();
     } catch (ex) {
-      $("log-meta-bar").innerHTML = `<span class="neg">读取日志失败: ${esc(ex.message)}</span>`;
+      $("log-meta-bar").innerHTML = `<span class="neg">读取失败: ${esc(ex.message)}</span>`;
     }
   }
 
   function renderLogEntries() {
     const vp = $("log-viewport");
+    vp.classList.toggle("nowrap", !state.logWrap);
     if (!state.logEntries.length) {
       vp.innerHTML = `<div class="dim" style="padding:18px;text-align:center;">没有匹配的日志行</div>`;
       return;
@@ -813,7 +1380,7 @@
       state.logEventSource = es;
       const btn = $("btn-log-stream");
       btn.classList.add("live-on");
-      btn.textContent = "■ 停止追踪 (SSE)";
+      btn.textContent = "■ 停止 (SSE)";
 
       es.addEventListener("line", (ev) => {
         try {
@@ -834,20 +1401,65 @@
       });
       es.addEventListener("rotated", () => loadLogTail());
       es.onerror = () => {
-        $("log-meta-bar").innerHTML = `<span class="warn">SSE 连接中断，正在尝试重连…</span>`;
+        $("log-meta-bar").innerHTML = `<span class="warn">SSE 连接中断，正在重连…</span>`;
       };
     });
   }
 
-  // ---------------- Backtests View ----------------
+  // ---------------- Backtests View (Local Only) ----------------
+
+  function renderOverviewRuns() {
+    if (!state.backtests.length) {
+      $("ov-runs-body").innerHTML = `<div class="dim">暂无回测结果</div>`;
+      return;
+    }
+    const top = state.backtests.slice(0, 6);
+    $("ov-runs-body").innerHTML = `
+      <table>
+        <thead>
+          <tr>
+            <th>Run ID</th><th>策略</th><th>标的</th>
+            <th class="num">净收益</th><th class="num">收益率</th>
+            <th class="num">PF</th><th class="num">最大回撤</th><th class="num">交易数</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${top
+            .map(
+              (r) => `
+            <tr class="clickable" data-open-run="${esc(r.id)}">
+              <td class="mono">${esc(r.id)}</td>
+              <td><span class="pill ${r.kind === "twobook" ? "pill-cyan" : "pill-violet"}">${esc(r.rules)}</span></td>
+              <td class="dim">${esc((r.symbols || []).join(", "))}</td>
+              <td class="num ${clsSign(r.net_pnl)}">${fmtSigned(r.net_pnl)}</td>
+              <td class="num ${clsSign(r.return_pct)}">${fmtPct(r.return_pct, 2, true)}</td>
+              <td class="num">${r.profit_factor_infinite ? "∞" : fmtNum(r.profit_factor, 2)}</td>
+              <td class="num neg">${r.max_drawdown_pct != null ? fmtPct(-Math.abs(r.max_drawdown_pct), 2) : "--"}</td>
+              <td class="num">${r.trades}</td>
+            </tr>`
+            )
+            .join("")}
+        </tbody>
+      </table>
+    `;
+    $("ov-runs-body").querySelectorAll("[data-open-run]").forEach((tr) => {
+      tr.addEventListener("click", () => {
+        switchView("backtests");
+        selectBacktestRun(tr.dataset.openRun);
+      });
+    });
+  }
 
   async function loadBacktests() {
     try {
       const res = await apiGet("/api/backtests");
       state.backtests = res.runs || [];
       $("nav-badge-runs").textContent = String(state.backtests.length);
-      renderOverviewRuns();
+      setMobileBadge("m-badge-runs", state.backtests.length);
+      if (state.showBacktests) renderOverviewRuns();
       renderBacktestList();
+      const stack = $("bt-chart-stack");
+      if (stack) stack.style.display = state.backtests.length ? "flex" : "none";
       if (!state.selectedRunId && state.backtests.length) {
         selectBacktestRun(state.backtests[0].id);
       }
@@ -926,9 +1538,7 @@
 
   async function selectBacktestRun(runId, book) {
     state.selectedRunId = runId;
-    if (book) state.selectedBook = book;
-    else state.selectedBook = "combined";
-
+    state.selectedBook = book || "combined";
     renderBacktestList();
     $("bt-detail-title").textContent = `加载中: ${runId} …`;
     try {
@@ -953,7 +1563,7 @@
     const stats = sub.stats || {};
 
     $("bt-detail-title").textContent = c.id;
-    $("bt-detail-meta").textContent = `${c.rules} · 标的: ${(c.symbols || []).join(", ")} · 路径: ${c.path_mode || "-"} · Funding: ${c.use_funding ? "开" : "关"} · 滑点: ${c.slippage ?? 0} · 采样点数: ${d.equity.length}/${d.equity_total_points}`;
+    $("bt-detail-meta").textContent = `${c.rules} · 标的: ${(c.symbols || []).join(", ")} · 路径: ${c.path_mode || "-"} · Funding: ${c.use_funding ? "开" : "关"} · 滑点: ${c.slippage ?? 0}`;
 
     const switcher = $("bt-book-switcher");
     switcher.style.display = c.has_subbooks ? "inline-flex" : "none";
@@ -972,7 +1582,7 @@
         <div class="kpi-sub ${clsSign(retPct)}">${fmtPct(retPct, 2, true)}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">盈亏比 Profit Factor</div>
+        <div class="kpi-label">盈亏比 PF</div>
         <div class="kpi-value">${stats.profit_factor_infinite ? "∞" : fmtNum(stats.profit_factor, 2)}</div>
         <div class="kpi-sub">t-stat ${fmtNum(stats.t_stat, 2)}</div>
       </div>
@@ -982,9 +1592,9 @@
         <div class="kpi-sub">绝对额 ${fmtNum(stats.max_drawdown)}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">胜率 / 交易笔数</div>
+        <div class="kpi-label">胜率 / 笔数</div>
         <div class="kpi-value">${fmtPct(stats.win_rate, 1)}</div>
-        <div class="kpi-sub">${stats.wins || 0} 胜 / ${stats.losses || 0} 负 (共 ${stats.trades || 0})</div>
+        <div class="kpi-sub">${stats.wins || 0} 胜 / ${stats.losses || 0} 负</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">手续费 / 资金费</div>
@@ -992,7 +1602,7 @@
         <div class="kpi-sub ${clsSign(sub.funding)}">Funding ${fmtSigned(sub.funding)}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">平均持仓时长</div>
+        <div class="kpi-label">平均持仓</div>
         <div class="kpi-value">${stats.mean_hold_hours != null ? fmtNum(stats.mean_hold_hours, 1) + "h" : "--"}</div>
         <div class="kpi-sub">初始 ${fmtNum(startEq, 0)}</div>
       </div>
@@ -1016,23 +1626,25 @@
       raw: p,
     }));
 
-    const series = [
-      { name: "Equity", color: "#38bdf8", fill: true, points: eqPoints },
-      { name: "Wallet", color: "#94a3b8", dashed: true, width: 1.25, points: walPoints },
-    ];
-
-    window.AGYCharts.drawLineChart($("canvas-bt-equity"), series, {
-      isPct,
-      zeroLine: isPct,
-      onHover: (hits) => {
-        if (!hits || !hits.length) {
-          $("bt-eq-hover-info").textContent = "移动鼠标查看明细";
-          return;
-        }
-        const raw = hits[0].point.raw;
-        $("bt-eq-hover-info").textContent = `${raw.t || ""} | Equity ${fmtNum(raw.equity)} | Wallet ${fmtNum(raw.wallet)} | Ret ${fmtPct(raw.ret_pct, 2, true)}`;
-      },
-    });
+    window.AGYCharts.drawLineChart(
+      $("canvas-bt-equity"),
+      [
+        { name: "Equity", color: "#38bdf8", fill: true, points: eqPoints },
+        { name: "Wallet", color: "#94a3b8", dashed: true, width: 1.25, points: walPoints },
+      ],
+      {
+        isPct,
+        zeroLine: isPct,
+        onHover: (hits) => {
+          if (!hits || !hits.length) {
+            $("bt-eq-hover-info").textContent = "滑动或悬停查看明细";
+            return;
+          }
+          const raw = hits[0].point.raw;
+          $("bt-eq-hover-info").textContent = `${fmtTimeShort(raw.t)} | Eq ${fmtNum(raw.equity)} | Ret ${fmtPct(raw.ret_pct, 2, true)}`;
+        },
+      }
+    );
 
     const ddPoints = eq.map((p) => ({ ms: p.ms, t: p.t, y: p.dd_pct, raw: p }));
     window.AGYCharts.drawLineChart(
@@ -1047,7 +1659,7 @@
             return;
           }
           const raw = hits[0].point.raw;
-          $("bt-dd-hover-info").textContent = `${raw.t || ""} | DD ${fmtPct(raw.dd_pct, 2)}`;
+          $("bt-dd-hover-info").textContent = `${fmtTimeShort(raw.t)} | DD ${fmtPct(raw.dd_pct, 2)}`;
         },
       }
     );
@@ -1077,9 +1689,9 @@
     const pairHtml = pair?.mtm
       ? `
         <div class="proc-meta" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
-          <div class="proc-kv"><span>E0/B4 日收益相关性</span><span class="mono cyan">${fmtNum(pair.mtm.correlation, 4)}</span></div>
-          <div class="proc-kv"><span>回撤重叠天数占比</span><span class="mono">${fmtPct(pair.mtm.drawdown_overlap_share, 1)}</span></div>
-          <div class="proc-kv"><span>E0 亏损日 B4 均收益</span><span class="mono ${clsSign(pair.mtm.b4_mean_on_e0_loss_days)}">${fmtSigned(pair.mtm.b4_mean_on_e0_loss_days)}</span></div>
+          <div class="proc-kv"><span>E0/B4 相关性</span><span class="mono cyan">${fmtNum(pair.mtm.correlation, 4)}</span></div>
+          <div class="proc-kv"><span>回撤重叠占比</span><span class="mono">${fmtPct(pair.mtm.drawdown_overlap_share, 1)}</span></div>
+          <div class="proc-kv"><span>E0亏日B4均值</span><span class="mono ${clsSign(pair.mtm.b4_mean_on_e0_loss_days)}">${fmtSigned(pair.mtm.b4_mean_on_e0_loss_days)}</span></div>
           <div class="proc-kv"><span>样本交易日</span><span class="mono">${pair.mtm.days} 天</span></div>
         </div>`
       : "";
@@ -1117,7 +1729,6 @@
     });
 
     $("bt-trades-sub").textContent = `显示 ${filtered.length} / 共 ${trades.length} 笔`;
-
     if (!filtered.length) {
       $("bt-trades-table").innerHTML = `<div class="dim">没有符合筛选条件的交易</div>`;
       return;
@@ -1165,8 +1776,6 @@
       });
     });
   }
-
-  // ---------------- Multi-Run Comparison ----------------
 
   async function updateComparison() {
     const ids = Array.from(state.compareIds);
@@ -1265,15 +1874,15 @@
     });
     try {
       const data = await apiGet(`/api/klines?${qs.toString()}`);
-      $("kline-hover-info").textContent = `数据源: ${data.source} (${data.count} 根 K 线)`;
+      $("kline-hover-info").textContent = `${data.source} (${data.count} 根)`;
       requestAnimationFrame(() => {
         window.AGYCharts.drawKlineChart($("canvas-kline"), data.bars || [], t, {
           onHover: (b) => {
             if (!b) {
-              $("kline-hover-info").textContent = `数据源: ${data.source} (${data.count} 根 K 线)`;
+              $("kline-hover-info").textContent = `${data.source} (${data.count} 根)`;
               return;
             }
-            $("kline-hover-info").textContent = `${window.AGYCharts.fmtDateShort(b.t)} | O:${b.o} H:${b.h} L:${b.l} C:${b.c} V:${fmtNum(b.v, 1)}`;
+            $("kline-hover-info").textContent = `${window.AGYCharts.fmtDateShort(b.t)} | O:${b.o} H:${b.h} L:${b.l} C:${b.c}`;
           },
         });
       });
@@ -1286,23 +1895,70 @@
   // ---------------- Event Wiring ----------------
 
   function initEvents() {
-    document.querySelectorAll(".nav-item").forEach((btn) => {
+    document.querySelectorAll(".nav-item, .m-tab").forEach((btn) => {
       btn.addEventListener("click", () => switchView(btn.dataset.view));
     });
 
     $("btn-refresh").addEventListener("click", () => {
       refreshRuntime();
-      if (state.activeView === "backtests") loadBacktests();
+      if (state.activeView === "compare") refreshCompareEquity();
+      if (state.activeView === "backtests" && state.showBacktests) loadBacktests();
       if (state.activeView === "logs" && !state.logEventSource) loadLogTail();
     });
 
+    const togglePoll = () => {
+      state.autoPoll = !state.autoPoll;
+      updatePollIndicators();
+      if (state.autoPoll) refreshRuntime();
+    };
+    $("btn-toggle-poll").addEventListener("click", togglePoll);
+    $("btn-mobile-poll").addEventListener("click", togglePoll);
+
     $("btn-goto-backtests").addEventListener("click", () => switchView("backtests"));
 
-    $("btn-toggle-poll").addEventListener("click", () => {
-      state.autoPoll = !state.autoPoll;
-      $("btn-toggle-poll").textContent = state.autoPoll ? "自动 5s" : "已暂停";
-      if (state.autoPoll) refreshRuntime();
+    // Overview equity chart controls
+    $("ov-chart-mode").querySelectorAll(".chip").forEach((ch) => {
+      ch.addEventListener("click", () => {
+        state.ovChartMode = ch.dataset.mode;
+        $("ov-chart-mode").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === ch));
+        renderOverviewChart();
+      });
     });
+    $("ov-chart-range").querySelectorAll(".chip").forEach((ch) => {
+      ch.addEventListener("click", () => {
+        state.ovChartRange = ch.dataset.range;
+        $("ov-chart-range").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === ch));
+        refreshOverviewEquity();
+      });
+    });
+
+    // Compare view controls
+    $("cmp-chart-mode").querySelectorAll(".chip").forEach((ch) => {
+      ch.addEventListener("click", () => {
+        state.cmpChartMode = ch.dataset.mode;
+        $("cmp-chart-mode").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === ch));
+        renderCompareChart();
+      });
+    });
+    $("cmp-chart-range").querySelectorAll(".chip").forEach((ch) => {
+      ch.addEventListener("click", () => {
+        state.cmpChartRange = ch.dataset.range;
+        $("cmp-chart-range").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === ch));
+        refreshCompareEquity();
+      });
+    });
+    $("cmp-pos-scheme-filter").addEventListener("change", () =>
+      renderComparePositions(getTwobookInstances().filter((x) => x && x.available && x.combined))
+    );
+    $("cmp-pos-book-filter").addEventListener("change", () =>
+      renderComparePositions(getTwobookInstances().filter((x) => x && x.available && x.combined))
+    );
+    const rerenderCmpHist = () =>
+      renderCompareHistory(getTwobookInstances().filter((x) => x && x.available && x.combined));
+    $("cmp-hist-scheme-filter").addEventListener("change", rerenderCmpHist);
+    $("cmp-hist-book-filter").addEventListener("change", rerenderCmpHist);
+    $("cmp-hist-pnl-filter").addEventListener("change", rerenderCmpHist);
+    $("cmp-hist-search").addEventListener("input", rerenderCmpHist);
 
     // Live subtabs
     document.querySelectorAll("[data-live-tab]").forEach((btn) => {
@@ -1323,6 +1979,11 @@
       stopLogStream();
       loadLogTail();
       if (wasStreaming) toggleLogStream();
+    });
+    $("btn-log-filter-toggle").addEventListener("click", () => {
+      const row = $("logs-secondary-row");
+      const open = row.classList.toggle("open");
+      $("btn-log-filter-toggle").textContent = open ? "筛选 ▴" : "筛选 ▾";
     });
     $("log-level-chips").querySelectorAll(".chip").forEach((ch) => {
       ch.addEventListener("click", () => {
@@ -1346,9 +2007,14 @@
       loadLogTail();
     });
     $("btn-log-stream").addEventListener("click", toggleLogStream);
+    $("btn-log-wrap").addEventListener("click", () => {
+      state.logWrap = !state.logWrap;
+      $("btn-log-wrap").textContent = `换行: ${state.logWrap ? "开" : "关"}`;
+      renderLogEntries();
+    });
     $("btn-log-autoscroll").addEventListener("click", () => {
       state.logAutoScroll = !state.logAutoScroll;
-      $("btn-log-autoscroll").textContent = `自动滚动: ${state.logAutoScroll ? "开" : "关"}`;
+      $("btn-log-autoscroll").textContent = `滚动: ${state.logAutoScroll ? "开" : "关"}`;
     });
 
     // Backtest controls
@@ -1410,7 +2076,6 @@
 
   initEvents();
   refreshRuntime();
-  loadBacktests();
   state.pollTimer = setInterval(() => {
     if (state.autoPoll) refreshRuntime();
   }, 5000);
