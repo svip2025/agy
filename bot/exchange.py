@@ -1,0 +1,835 @@
+"""Unified exchange adapter supporting Bybit v5 (Demo/Live) and Binance Futures (Demo/Live).
+
+Pure Python 3 standard library (zero third-party dependencies).
+Uses official public hosts for clean market klines / mark prices and routes signed
+trading calls to the configured demo or live execution endpoint.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from typing import Any
+
+from bot import rules as R
+from bot.paths import RUNTIME_DIR, ensure_parent, resolve_config_file
+
+REQ_TIMEOUT = 8
+REQ_DEADLINE = 10
+RECV_WINDOW_MS = 10000
+UA = "agy-twobook/1.0"
+
+DEFAULT_COMPRESS_WIDTH_BY_BASE = {
+    "BTC": 0.0090,
+    "ETH": 0.0130,
+}
+
+
+@dataclass(frozen=True)
+class ExchangeFilter:
+    symbol: str
+    tick: float
+    step: float
+    min_qty: float
+    min_notional: float
+    compress_width: float | None = None
+    settle_coin: str = "USDT"
+
+
+def load_dotenv(path: str | None = None) -> dict[str, str]:
+    """Read key=value pairs from .env; process environment always overrides."""
+    env: dict[str, str] = {}
+    target = path or resolve_config_file(".env")
+    if os.path.isfile(target):
+        with open(target, encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, _, v = s.partition("=")
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k:
+                    env[k] = v
+    for k, v in os.environ.items():
+        env[k] = v
+    return env
+
+
+def _urlopen_deadline(req: urllib.request.Request, timeout: int = REQ_TIMEOUT, deadline: int = REQ_DEADLINE) -> tuple[str, dict[str, str]]:
+    box: dict[str, Any] = {}
+
+    def _run() -> None:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                box["data"] = (resp.read().decode("utf-8", "replace"), dict(resp.headers.items()))
+        except Exception as ex:
+            box["exc"] = ex
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    t.join(deadline)
+    if t.is_alive():
+        raise TimeoutError(f"HTTP request exceeded {deadline}s deadline: {req.full_url}")
+    if "exc" in box:
+        raise box["exc"]
+    return box["data"]
+
+
+def install_symbol_filters(filters: dict[str, ExchangeFilter]) -> None:
+    """Register exchange symbol precision & compression widths in bot.rules tables."""
+    syms = list(R.SYMBOLS)
+    for sym, flt in filters.items():
+        R.TICK[sym] = float(flt.tick)
+        R.QTY_STEP[sym] = float(flt.step)
+        R.MIN_QTY[sym] = float(flt.min_qty)
+        R.MIN_NOTIONAL[sym] = float(flt.min_notional)
+        if flt.compress_width is not None:
+            R.COMPRESS_MAX_WIDTH[sym] = float(flt.compress_width)
+        if sym not in syms:
+            syms.append(sym)
+    R.SYMBOLS = tuple(syms)
+
+
+def infer_compress_width(sym: str) -> float | None:
+    s = sym.upper()
+    if s in R.COMPRESS_MAX_WIDTH:
+        return float(R.COMPRESS_MAX_WIDTH[s])
+    for prefix, width in DEFAULT_COMPRESS_WIDTH_BY_BASE.items():
+        if s.startswith(prefix):
+            return width
+    return None
+
+
+def _interval_ms(interval: str) -> int:
+    m = {"1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000, "60": 3_600_000, "240": 14_400_000, "D": 86_400_000}
+    if interval not in m:
+        raise ValueError(f"unsupported interval: {interval}")
+    return m[interval]
+
+
+# ---------------------------------------------------------------------------
+# Bybit v5 Adapter (Linear Perpetuals — Demo & Live)
+# ---------------------------------------------------------------------------
+
+class BybitAdapter:
+    """Bybit v5 Linear Perpetual adapter with official-host market data & Demo/Live trading."""
+
+    exchange_name = "bybit"
+    _INTERVAL_MAP = {"1h": "60", "4h": "240", "1d": "D"}
+    _BENIGN_MODE_CODES = {110025}      # Position mode is not modified
+    _BENIGN_LEV_CODES = {110043}       # Set leverage not modified
+    _NOT_FOUND_CANCEL_CODES = {110001} # Order does not exist / already closed
+
+    def __init__(
+        self,
+        api_key: str,
+        api_secret: str,
+        *,
+        trade_base: str = "https://api-demo.bybit.com",
+        market_base: str = "https://api.bybit.com",
+        category: str = "linear",
+        settle_coin: str = "USDT",
+        hedge_mode: bool = True,
+        backoff_path: str | None = None,
+    ) -> None:
+        self.api_key = str(api_key or "").strip()
+        self.api_secret = str(api_secret or "").strip()
+        self.trade_base = trade_base.rstrip("/")
+        self.market_base = market_base.rstrip("/")
+        self.category = category
+        self.settle_coin = settle_coin.upper()
+        self.hedge_mode = bool(hedge_mode)
+        self._offset_ms = 0.0
+        self._synced_at = 0.0
+        self._backoff_until = 0.0
+        self._backoff_reason = ""
+        host = (urllib.parse.urlparse(self.trade_base).hostname or "bybit").lower()
+        self._backoff_path = backoff_path or os.path.join(RUNTIME_DIR, f"backoff.{host}.json")
+        self._load_backoff()
+
+    # -- rate-limit backoff & time sync --
+
+    def _load_backoff(self) -> None:
+        try:
+            with open(self._backoff_path, encoding="utf-8") as f:
+                d = json.load(f)
+            until = float(d.get("until") or 0.0)
+            if until > time.time():
+                self._backoff_until = until
+                self._backoff_reason = str(d.get("reason") or "persisted")
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _save_backoff(self) -> None:
+        try:
+            ensure_parent(self._backoff_path)
+            tmp = self._backoff_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"until": self._backoff_until, "reason": self._backoff_reason}, f)
+            os.replace(tmp, self._backoff_path)
+        except OSError:
+            pass
+
+    def backoff_remaining(self) -> float:
+        return max(0.0, self._backoff_until - time.time())
+
+    def sync_server_time(self, force: bool = False) -> float:
+        now_s = time.time()
+        if not force and self._synced_at and (now_s - self._synced_at) < 300:
+            return self._offset_ms
+        t0 = time.time() * 1000.0
+        r = self._request("GET", "/v5/market/time", signed=False, use_market_host=False)
+        t1 = time.time() * 1000.0
+        if isinstance(r, dict) and r.get("retCode") == 0:
+            st = float(r.get("time") or 0)
+            if st > 0 and (t1 - t0) <= 3000:
+                self._offset_ms = st - (t0 + t1) / 2.0
+                self._synced_at = now_s
+        return self._offset_ms
+
+    def _sign_v5(self, timestamp: str, payload: str, recv_window: str = str(RECV_WINDOW_MS)) -> str:
+        raw = f"{timestamp}{self.api_key}{recv_window}{payload}"
+        return hmac.new(self.api_secret.encode("utf-8"), raw.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        signed: bool = True,
+        use_market_host: bool = False,
+        _retried_ts: bool = False,
+    ) -> dict[str, Any]:
+        if signed and self.backoff_remaining() > 0:
+            return {"retCode": -429, "retMsg": f"local backoff {self.backoff_remaining():.1f}s: {self._backoff_reason}"}
+
+        base = self.market_base if (use_market_host and not signed) else self.trade_base
+        headers = {"User-Agent": UA}
+        body_bytes: bytes | None = None
+        url = f"{base}{path}"
+        payload_for_sig = ""
+
+        clean_params = {k: v for k, v in (params or {}).items() if v is not None}
+        if method.upper() == "GET":
+            qs = urllib.parse.urlencode(clean_params)
+            if qs:
+                url = f"{url}?{qs}"
+            payload_for_sig = qs
+        else:
+            payload_for_sig = json.dumps(clean_params, separators=(",", ":"))
+            body_bytes = payload_for_sig.encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        if signed:
+            if not self.api_key or not self.api_secret:
+                return {"retCode": -401, "retMsg": "missing BYBIT_DEMO_API_KEY/SECRET"}
+            self.sync_server_time()
+            ts = str(int(time.time() * 1000.0 + self._offset_ms))
+            rw = str(RECV_WINDOW_MS)
+            headers.update(
+                {
+                    "X-BAPI-API-KEY": self.api_key,
+                    "X-BAPI-TIMESTAMP": ts,
+                    "X-BAPI-RECV-WINDOW": rw,
+                    "X-BAPI-SIGN": self._sign_v5(ts, payload_for_sig, rw),
+                }
+            )
+
+        req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method.upper())
+        try:
+            raw_text, _ = _urlopen_deadline(req)
+            data = json.loads(raw_text)
+        except urllib.error.HTTPError as ex:
+            body_txt = ex.read().decode("utf-8", "replace")[:400]
+            if ex.code in (403, 418, 429):
+                self._backoff_until = time.time() + 60.0
+                self._backoff_reason = f"HTTP {ex.code}"
+                self._save_backoff()
+            return {"retCode": -ex.code, "retMsg": f"HTTP {ex.code}: {body_txt}"}
+        except Exception as ex:
+            return {"retCode": -1, "retMsg": str(ex)}
+
+        rc = int(data.get("retCode", -1)) if isinstance(data, dict) else -1
+        # 10002 = invalid request timestamp; retry GET once after resync (never auto-resend POST writes)
+        if rc == 10002 and signed and not _retried_ts:
+            self.sync_server_time(force=True)
+            if method.upper() == "GET":
+                return self._request(method, path, params, signed=signed, use_market_host=use_market_host, _retried_ts=True)
+        if rc == 10006:  # too many visits / rate limit
+            self._backoff_until = time.time() + 30.0
+            self._backoff_reason = "retCode 10006 rate limit"
+            self._save_backoff()
+        return data if isinstance(data, dict) else {"retCode": -1, "retMsg": "non-dict response"}
+
+    # -- position index helper --
+
+    def position_idx(self, pos_side: str) -> int:
+        if not self.hedge_mode:
+            return 0
+        return 1 if pos_side == "long" else 2
+
+    # -- public market data (official api.bybit.com) --
+
+    def fetch_symbol_filters(self, symbols: tuple[str, ...] | list[str]) -> dict[str, ExchangeFilter]:
+        out: dict[str, ExchangeFilter] = {}
+        for sym in symbols:
+            r = self._request(
+                "GET",
+                "/v5/market/instruments-info",
+                {"category": self.category, "symbol": sym},
+                signed=False,
+                use_market_host=True,
+            )
+            lst = ((r.get("result") or {}).get("list") or []) if r.get("retCode") == 0 else []
+            if not lst:
+                raise RuntimeError(f"Bybit instruments-info failed for {sym}: {r}")
+            x = lst[0]
+            pf = x.get("priceFilter") or {}
+            lf = x.get("lotSizeFilter") or {}
+            out[sym] = ExchangeFilter(
+                symbol=sym,
+                tick=float(pf["tickSize"]),
+                step=float(lf["qtyStep"]),
+                min_qty=float(lf["minOrderQty"]),
+                min_notional=float(lf.get("minNotionalValue") or 5.0),
+                compress_width=infer_compress_width(sym),
+                settle_coin=str(x.get("settleCoin") or self.settle_coin),
+            )
+        return out
+
+    def get_klines(self, sym: str, interval: str, limit: int = 200) -> list[dict[str, Any]]:
+        """Return strictly closed ascending klines [{t, o, h, l, c, v, close_t}, ...]."""
+        bybit_iv = self._INTERVAL_MAP.get(interval, interval)
+        span_ms = _interval_ms(interval)
+        # Bybit caps single-page limit at 1000; fetch limit+2 to safely drop forming bar
+        want = min(1000, max(10, int(limit) + 2))
+        r = self._request(
+            "GET",
+            "/v5/market/kline",
+            {"category": self.category, "symbol": sym, "interval": bybit_iv, "limit": want},
+            signed=False,
+            use_market_host=True,
+        )
+        if r.get("retCode") != 0:
+            raise RuntimeError(f"Bybit kline failed ({sym} {interval}): {r}")
+        server_ms = int(r.get("time") or (time.time() * 1000))
+        rows = (r.get("result") or {}).get("list") or []
+        bars: list[dict[str, Any]] = []
+        for row in rows:
+            t = int(row[0])
+            close_t = t + span_ms - 1
+            if close_t >= server_ms:
+                continue  # strictly closed bars only (zero lookahead)
+            bars.append(
+                {
+                    "t": t,
+                    "close_t": close_t,
+                    "o": float(row[1]),
+                    "h": float(row[2]),
+                    "l": float(row[3]),
+                    "c": float(row[4]),
+                    "v": float(row[5]),
+                }
+            )
+        bars.sort(key=lambda b: b["t"])
+        return bars[-int(limit) :]
+
+    def get_mark_price(self, sym: str) -> float:
+        r = self._request(
+            "GET",
+            "/v5/market/tickers",
+            {"category": self.category, "symbol": sym},
+            signed=False,
+            use_market_host=True,
+        )
+        if r.get("retCode") != 0:
+            raise RuntimeError(f"Bybit tickers failed ({sym}): {r}")
+        lst = (r.get("result") or {}).get("list") or []
+        if not lst:
+            raise RuntimeError(f"Bybit tickers empty for {sym}")
+        px = lst[0].get("markPrice") or lst[0].get("lastPrice")
+        return float(px)
+
+    # -- account, setup & queries --
+
+    def get_wallet_balance(self, coin: str | None = None) -> dict[str, Any]:
+        target = (coin or self.settle_coin).upper()
+        r = self._request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": target})
+        if r.get("retCode") != 0:
+            raise RuntimeError(f"Bybit wallet-balance failed: {r}")
+        accs = (r.get("result") or {}).get("list") or []
+        for acc in accs:
+            for c in acc.get("coin") or []:
+                if str(c.get("coin", "")).upper() == target:
+                    wb = float(c.get("walletBalance") or 0.0)
+                    eq = float(c.get("equity") or wb)
+                    avail = float(c.get("availableToWithdraw") or wb)
+                    return {"coin": target, "wallet": wb, "equity": eq, "available": avail}
+        return {"coin": target, "wallet": 0.0, "equity": 0.0, "available": 0.0}
+
+    def ensure_symbol_setup(self, sym: str, leverage: int, hedge_mode: bool | None = None) -> dict[str, Any]:
+        hm = self.hedge_mode if hedge_mode is None else bool(hedge_mode)
+        out: dict[str, Any] = {"symbol": sym}
+        mode_val = 3 if hm else 0
+        rm = self._request(
+            "POST",
+            "/v5/position/switch-mode",
+            {"category": self.category, "symbol": sym, "mode": mode_val},
+        )
+        if rm.get("retCode") not in (0, *self._BENIGN_MODE_CODES):
+            out["mode_err"] = rm
+        else:
+            out["mode"] = mode_val
+        lev_s = str(int(leverage))
+        rl = self._request(
+            "POST",
+            "/v5/position/set-leverage",
+            {"category": self.category, "symbol": sym, "buyLeverage": lev_s, "sellLeverage": lev_s},
+        )
+        if rl.get("retCode") not in (0, *self._BENIGN_LEV_CODES):
+            out["leverage_err"] = rl
+        else:
+            out["leverage"] = int(leverage)
+        return out
+
+    def get_positions(self, symbols: tuple[str, ...] | list[str] | None = None) -> list[dict[str, Any]]:
+        r = self._request("GET", "/v5/position/list", {"category": self.category, "settleCoin": self.settle_coin, "limit": 100})
+        if r.get("retCode") != 0:
+            raise RuntimeError(f"Bybit position/list failed: {r}")
+        wanted = set(symbols) if symbols else None
+        out: list[dict[str, Any]] = []
+        for p in (r.get("result") or {}).get("list") or []:
+            sym = str(p.get("symbol") or "")
+            if wanted is not None and sym not in wanted:
+                continue
+            size = float(p.get("size") or 0.0)
+            if size <= 0.0:
+                continue
+            side = "long" if str(p.get("side", "")).lower() == "buy" else "short"
+            out.append(
+                {
+                    "symbol": sym,
+                    "side": side,
+                    "qty": size,
+                    "entry": float(p.get("avgPrice") or 0.0),
+                    "mark": float(p.get("markPrice") or 0.0),
+                    "unrealized": float(p.get("unrealisedPnl") or 0.0),
+                    "leverage": int(float(p.get("leverage") or 1)),
+                    "position_idx": int(p.get("positionIdx") or 0),
+                }
+            )
+        return out
+
+    def get_open_orders(self, sym: str) -> list[dict[str, Any]]:
+        """Fetch BOTH regular active orders and conditional StopOrders on Bybit v5."""
+        merged: dict[str, dict[str, Any]] = {}
+        for filt in ("Order", "StopOrder"):
+            r = self._request(
+                "GET",
+                "/v5/order/realtime",
+                {"category": self.category, "symbol": sym, "orderFilter": filt, "limit": 50},
+            )
+            if r.get("retCode") != 0:
+                raise RuntimeError(f"Bybit order/realtime failed ({sym} {filt}): {r}")
+            for o in (r.get("result") or {}).get("list") or []:
+                oid = str(o.get("orderId") or "")
+                if oid:
+                    merged[oid] = o
+        return list(merged.values())
+
+    def get_order_by_cid(self, sym: str, client_order_id: str) -> dict[str, Any]:
+        """Look up order status across realtime (Order + StopOrder) and order history."""
+        cid = str(client_order_id)[:36]
+        for filt in ("StopOrder", "Order"):
+            r = self._request(
+                "GET",
+                "/v5/order/realtime",
+                {"category": self.category, "symbol": sym, "orderLinkId": cid, "orderFilter": filt},
+            )
+            if r.get("retCode") == 0:
+                lst = (r.get("result") or {}).get("list") or []
+                if lst:
+                    return self._normalize_order(lst[0])
+        rh = self._request(
+            "GET",
+            "/v5/order/history",
+            {"category": self.category, "symbol": sym, "orderLinkId": cid, "limit": 5},
+        )
+        if rh.get("retCode") == 0:
+            lst = (rh.get("result") or {}).get("list") or []
+            if lst:
+                return self._normalize_order(lst[0])
+        return {"status": "NOT_FOUND", "client_order_id": cid}
+
+    @staticmethod
+    def _normalize_order(o: dict[str, Any]) -> dict[str, Any]:
+        raw_st = str(o.get("orderStatus") or "")
+        if raw_st in ("New", "Untriggered", "PartiallyFilled", "Triggered"):
+            st = "OPEN"
+        elif raw_st == "Filled":
+            st = "FILLED"
+        elif raw_st in ("Cancelled", "Rejected", "Deactivated", "PartiallyFilledCanceled"):
+            st = "CANCELLED"
+        else:
+            st = raw_st.upper() or "UNKNOWN"
+        return {
+            "status": st,
+            "raw_status": raw_st,
+            "order_id": str(o.get("orderId") or ""),
+            "client_order_id": str(o.get("orderLinkId") or ""),
+            "symbol": str(o.get("symbol") or ""),
+            "side": str(o.get("side") or ""),
+            "qty": float(o.get("qty") or 0.0),
+            "filled_qty": float(o.get("cumExecQty") or 0.0),
+            "avg_price": float(o.get("avgPrice") or 0.0),
+            "fee": float(o.get("cumExecFee") or 0.0),
+            "trigger_price": float(o.get("triggerPrice") or 0.0),
+            "reduce_only": bool(o.get("reduceOnly")),
+            "updated_ms": int(o.get("updatedTime") or 0),
+        }
+
+    # -- order placement & cancellation --
+
+    def place_stop_entry(
+        self,
+        sym: str,
+        pos_side: str,
+        qty: float,
+        trigger_px: float,
+        client_order_id: str,
+    ) -> dict[str, Any]:
+        """Place conditional breakout entry STOP_MARKET (LastPrice trigger)."""
+        side = "Buy" if pos_side == "long" else "Sell"
+        tdir = 1 if pos_side == "long" else 2  # 1=rise to trigger, 2=fall to trigger
+        body = {
+            "category": self.category,
+            "symbol": sym,
+            "side": side,
+            "orderType": "Market",
+            "qty": R.fmt_qty(qty, sym),
+            "triggerPrice": R.fmt_price(trigger_px, sym),
+            "triggerDirection": tdir,
+            "triggerBy": "LastPrice",
+            "reduceOnly": False,
+            "positionIdx": self.position_idx(pos_side),
+            "orderLinkId": str(client_order_id)[:36],
+        }
+        r = self._request("POST", "/v5/order/create", body)
+        if r.get("retCode") == 0:
+            res = r.get("result") or {}
+            return {"ok": True, "order_id": str(res.get("orderId") or ""), "client_order_id": str(res.get("orderLinkId") or body["orderLinkId"]), "raw": r}
+        return {"ok": False, "error": r}
+
+    def place_market_entry(
+        self,
+        sym: str,
+        pos_side: str,
+        qty: float,
+        client_order_id: str,
+    ) -> dict[str, Any]:
+        """Place immediate market entry order."""
+        side = "Buy" if pos_side == "long" else "Sell"
+        body = {
+            "category": self.category,
+            "symbol": sym,
+            "side": side,
+            "orderType": "Market",
+            "qty": R.fmt_qty(qty, sym),
+            "reduceOnly": False,
+            "positionIdx": self.position_idx(pos_side),
+            "orderLinkId": str(client_order_id)[:36],
+        }
+        r = self._request("POST", "/v5/order/create", body)
+        if r.get("retCode") == 0:
+            res = r.get("result") or {}
+            return {"ok": True, "order_id": str(res.get("orderId") or ""), "client_order_id": str(res.get("orderLinkId") or body["orderLinkId"]), "raw": r}
+        return {"ok": False, "error": r}
+
+    def place_reduce_stop(
+        self,
+        sym: str,
+        pos_side: str,
+        qty: float,
+        stop_px: float,
+        client_order_id: str,
+    ) -> dict[str, Any]:
+        """Place per-book reduce-only conditional STOP_MARKET (MarkPrice trigger).
+
+        Using reduce-only conditional orders instead of position-level set-trading-stop
+        allows Book A (E0) and Book B (B4) to maintain independent stops even when both
+        hold the same symbol & side on a single Hedge Mode account.
+        """
+        close_side = "Sell" if pos_side == "long" else "Buy"
+        tdir = 2 if pos_side == "long" else 1  # long SL triggers on fall (2); short SL on rise (1)
+        body = {
+            "category": self.category,
+            "symbol": sym,
+            "side": close_side,
+            "orderType": "Market",
+            "qty": R.fmt_qty(qty, sym),
+            "triggerPrice": R.fmt_price(stop_px, sym),
+            "triggerDirection": tdir,
+            "triggerBy": "MarkPrice",
+            "reduceOnly": True,
+            "closeOnTrigger": True,
+            "positionIdx": self.position_idx(pos_side),
+            "orderLinkId": str(client_order_id)[:36],
+        }
+        r = self._request("POST", "/v5/order/create", body)
+        if r.get("retCode") == 0:
+            res = r.get("result") or {}
+            return {"ok": True, "order_id": str(res.get("orderId") or ""), "client_order_id": str(res.get("orderLinkId") or body["orderLinkId"]), "raw": r}
+        return {"ok": False, "error": r}
+
+    def close_position_market(
+        self,
+        sym: str,
+        pos_side: str,
+        qty: float,
+        client_order_id: str,
+    ) -> dict[str, Any]:
+        close_side = "Sell" if pos_side == "long" else "Buy"
+        body = {
+            "category": self.category,
+            "symbol": sym,
+            "side": close_side,
+            "orderType": "Market",
+            "qty": R.fmt_qty(qty, sym),
+            "reduceOnly": True,
+            "positionIdx": self.position_idx(pos_side),
+            "orderLinkId": str(client_order_id)[:36],
+        }
+        r = self._request("POST", "/v5/order/create", body)
+        if r.get("retCode") == 0:
+            res = r.get("result") or {}
+            return {"ok": True, "order_id": str(res.get("orderId") or ""), "client_order_id": str(res.get("orderLinkId") or body["orderLinkId"]), "raw": r}
+        return {"ok": False, "error": r}
+
+    def cancel_order(self, sym: str, *, order_id: str | None = None, client_order_id: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"category": self.category, "symbol": sym}
+        if order_id:
+            body["orderId"] = str(order_id)
+        elif client_order_id:
+            body["orderLinkId"] = str(client_order_id)[:36]
+        else:
+            return {"ok": False, "error": "need order_id or client_order_id"}
+        r = self._request("POST", "/v5/order/cancel", body)
+        if r.get("retCode") in (0, *self._NOT_FOUND_CANCEL_CODES):
+            return {"ok": True, "raw": r}
+        return {"ok": False, "error": r}
+
+
+# ---------------------------------------------------------------------------
+# Binance Futures Adapter (preserves Binance Demo / Live option support)
+# ---------------------------------------------------------------------------
+
+class BinanceAdapter:
+    """Binance Futures adapter wrapping bot.engine + official fapi public market klines."""
+
+    exchange_name = "binance"
+    MARKET_BASE = "https://fapi.binance.com"
+
+    def __init__(self, *, settle_coin: str = "USDC") -> None:
+        from bot import engine as E
+
+        self.E = E
+        self.settle_coin = settle_coin.upper()
+
+    def backoff_remaining(self) -> float:
+        return self.E.backoff_remaining()
+
+    def _public_get(self, path: str, params: dict[str, Any]) -> Any:
+        qs = urllib.parse.urlencode(params)
+        req = urllib.request.Request(f"{self.MARKET_BASE}{path}?{qs}", headers={"User-Agent": UA})
+        raw, _ = _urlopen_deadline(req)
+        return json.loads(raw)
+
+    def fetch_symbol_filters(self, symbols: tuple[str, ...] | list[str]) -> dict[str, ExchangeFilter]:
+        info = self._public_get("/fapi/v1/exchangeInfo", {})
+        by_sym = {str(s["symbol"]).upper(): s for s in info.get("symbols") or []}
+        out: dict[str, ExchangeFilter] = {}
+        for sym in symbols:
+            if sym in R.TICK:
+                out[sym] = ExchangeFilter(
+                    symbol=sym,
+                    tick=float(R.TICK[sym]),
+                    step=float(R.QTY_STEP[sym]),
+                    min_qty=float(R.MIN_QTY[sym]),
+                    min_notional=float(R.MIN_NOTIONAL[sym]),
+                    compress_width=infer_compress_width(sym),
+                    settle_coin=self.settle_coin,
+                )
+                continue
+            x = by_sym.get(sym.upper())
+            if not x:
+                raise RuntimeError(f"Binance exchangeInfo missing {sym}")
+            fmap = {f["filterType"]: f for f in x.get("filters") or []}
+            out[sym] = ExchangeFilter(
+                symbol=sym,
+                tick=float(fmap["PRICE_FILTER"]["tickSize"]),
+                step=float(fmap["LOT_SIZE"]["stepSize"]),
+                min_qty=float(fmap["LOT_SIZE"]["minQty"]),
+                min_notional=float((fmap.get("MIN_NOTIONAL") or {}).get("notional") or 5.0),
+                compress_width=infer_compress_width(sym),
+                settle_coin=str(x.get("marginAsset") or self.settle_coin),
+            )
+        return out
+
+    def get_klines(self, sym: str, interval: str, limit: int = 200) -> list[dict[str, Any]]:
+        rows = self._public_get("/fapi/v1/klines", {"symbol": sym, "interval": interval, "limit": min(1500, int(limit) + 2)})
+        now_ms = int(time.time() * 1000)
+        bars: list[dict[str, Any]] = []
+        for row in rows:
+            t = int(row[0])
+            close_t = int(row[6])
+            if close_t >= now_ms:
+                continue
+            bars.append(
+                {
+                    "t": t,
+                    "close_t": close_t,
+                    "o": float(row[1]),
+                    "h": float(row[2]),
+                    "l": float(row[3]),
+                    "c": float(row[4]),
+                    "v": float(row[5]),
+                }
+            )
+        bars.sort(key=lambda b: b["t"])
+        return bars[-int(limit) :]
+
+    def get_mark_price(self, sym: str) -> float:
+        r = self._public_get("/fapi/v1/premiumIndex", {"symbol": sym})
+        return float(r["markPrice"])
+
+    def get_wallet_balance(self, coin: str | None = None) -> dict[str, Any]:
+        target = (coin or self.settle_coin).upper()
+        bal = self.E.balances()
+        if isinstance(bal, list):
+            for b in bal:
+                if str(b.get("asset", "")).upper() == target:
+                    wb = float(b.get("balance") or 0.0)
+                    avail = float(b.get("availableBalance") or wb)
+                    return {"coin": target, "wallet": wb, "equity": wb + float(b.get("crossUnPnl") or 0.0), "available": avail}
+        return {"coin": target, "wallet": 0.0, "equity": 0.0, "available": 0.0}
+
+    def ensure_symbol_setup(self, sym: str, leverage: int, hedge_mode: bool | None = None) -> dict[str, Any]:
+        return {"symbol": sym, "res": self.E.set_isolated_leverage(sym, int(leverage))}
+
+    def get_positions(self, symbols: tuple[str, ...] | list[str] | None = None) -> list[dict[str, Any]]:
+        wanted = set(symbols) if symbols else None
+        out = []
+        for p in self.E.positions():
+            sym = str(p.get("symbol") or "")
+            if wanted is not None and sym not in wanted:
+                continue
+            amt = float(p.get("positionAmt") or 0.0)
+            if amt == 0.0:
+                continue
+            out.append(
+                {
+                    "symbol": sym,
+                    "side": "long" if amt > 0 else "short",
+                    "qty": abs(amt),
+                    "entry": float(p.get("entryPrice") or 0.0),
+                    "mark": float(p.get("markPrice") or 0.0),
+                    "unrealized": float(p.get("unRealizedProfit") or 0.0),
+                    "leverage": int(float(p.get("leverage") or 1)),
+                    "position_idx": 0,
+                }
+            )
+        return out
+
+    def get_open_orders(self, sym: str) -> list[dict[str, Any]]:
+        res = self.E.open_algos(sym)
+        return res if isinstance(res, list) else []
+
+    def get_order_by_cid(self, sym: str, client_order_id: str) -> dict[str, Any]:
+        cid = str(client_order_id)[:36]
+        r = self.E.req("/fapi/v1/algoOrder", {"clientAlgoId": cid})
+        if isinstance(r, dict) and not r.get("ERR") and r.get("algoId"):
+            raw = str(r.get("algoStatus") or "")
+            st = "OPEN" if raw == "NEW" else ("FILLED" if raw == "FINISHED" else "CANCELLED")
+            return {
+                "status": st,
+                "raw_status": raw,
+                "order_id": str(r.get("algoId")),
+                "client_order_id": cid,
+                "symbol": sym,
+                "filled_qty": float(r.get("quantity") or 0.0) if st == "FILLED" else 0.0,
+                "avg_price": float(r.get("actualPrice") or r.get("triggerPrice") or 0.0),
+                "fee": 0.0,
+            }
+        ro = self.E.req("/fapi/v1/order", {"symbol": sym, "origClientOrderId": cid})
+        if isinstance(ro, dict) and not ro.get("ERR") and ro.get("orderId"):
+            raw = str(ro.get("status") or "")
+            st = "OPEN" if raw in ("NEW", "PARTIALLY_FILLED") else ("FILLED" if raw == "FILLED" else "CANCELLED")
+            return {
+                "status": st,
+                "raw_status": raw,
+                "order_id": str(ro.get("orderId")),
+                "client_order_id": cid,
+                "symbol": sym,
+                "filled_qty": float(ro.get("executedQty") or 0.0),
+                "avg_price": float(ro.get("avgPrice") or 0.0),
+                "fee": 0.0,
+            }
+        return {"status": "NOT_FOUND", "client_order_id": cid}
+
+    def place_stop_entry(self, sym: str, pos_side: str, qty: float, trigger_px: float, client_order_id: str) -> dict[str, Any]:
+        side = "BUY" if pos_side == "long" else "SELL"
+        r = self.E.place_algo(sym, side, "STOP_MARKET", qty, trigger_px, reduce=False, cid=str(client_order_id)[:36])
+        ok = isinstance(r, dict) and not r.get("ERR") and bool(r.get("algoId"))
+        return {"ok": ok, "order_id": str(r.get("algoId") or "") if ok else "", "client_order_id": str(client_order_id)[:36], "raw": r}
+
+    def place_market_entry(self, sym: str, pos_side: str, qty: float, client_order_id: str) -> dict[str, Any]:
+        side = "BUY" if pos_side == "long" else "SELL"
+        r = self.E.market(sym, side, qty, reduce=False, client_order_id=str(client_order_id)[:36])
+        ok = isinstance(r, dict) and not r.get("ERR") and bool(r.get("orderId"))
+        return {"ok": ok, "order_id": str(r.get("orderId") or "") if ok else "", "client_order_id": str(client_order_id)[:36], "raw": r}
+
+    def place_reduce_stop(self, sym: str, pos_side: str, qty: float, stop_px: float, client_order_id: str) -> dict[str, Any]:
+        close_side = "SELL" if pos_side == "long" else "BUY"
+        r = self.E.place_algo(sym, close_side, "STOP_MARKET", qty, stop_px, reduce=True, cid=str(client_order_id)[:36])
+        ok = isinstance(r, dict) and not r.get("ERR") and bool(r.get("algoId"))
+        return {"ok": ok, "order_id": str(r.get("algoId") or "") if ok else "", "client_order_id": str(client_order_id)[:36], "raw": r}
+
+    def close_position_market(self, sym: str, pos_side: str, qty: float, client_order_id: str) -> dict[str, Any]:
+        close_side = "SELL" if pos_side == "long" else "BUY"
+        r = self.E.market(sym, close_side, qty, reduce=True, client_order_id=str(client_order_id)[:36])
+        ok = isinstance(r, dict) and not r.get("ERR") and bool(r.get("orderId"))
+        return {"ok": ok, "order_id": str(r.get("orderId") or "") if ok else "", "client_order_id": str(client_order_id)[:36], "raw": r}
+
+    def cancel_order(self, sym: str, *, order_id: str | None = None, client_order_id: str | None = None) -> dict[str, Any]:
+        if order_id:
+            r = self.E.cancel_algo(int(order_id))
+            ok = isinstance(r, dict) and not r.get("ERR")
+            return {"ok": ok, "raw": r}
+        return {"ok": False, "error": "Binance cancel_algo requires order_id"}
+
+
+def build_adapter(env: dict[str, str] | None = None) -> BybitAdapter | BinanceAdapter:
+    """Factory selecting BybitAdapter or BinanceAdapter from config/.env."""
+    cfg = load_dotenv() if env is None else env
+    ex = str(cfg.get("EXCHANGE") or "bybit").strip().lower()
+    if ex == "bybit":
+        return BybitAdapter(
+            api_key=cfg.get("BYBIT_DEMO_API_KEY") or cfg.get("BYBIT_API_KEY") or "",
+            api_secret=cfg.get("BYBIT_DEMO_API_SECRET") or cfg.get("BYBIT_API_SECRET") or "",
+            trade_base=cfg.get("BYBIT_BASE") or "https://api-demo.bybit.com",
+            market_base=cfg.get("BYBIT_MARKET_BASE") or "https://api.bybit.com",
+            settle_coin=cfg.get("BYBIT_SETTLE_COIN") or "USDT",
+            hedge_mode=str(cfg.get("BYBIT_HEDGE_MODE") or "true").lower() not in ("0", "false", "no"),
+        )
+    if ex == "binance":
+        return BinanceAdapter(settle_coin=cfg.get("BINANCE_SETTLE_COIN") or "USDC")
+    raise ValueError(f"unsupported EXCHANGE={ex!r}; expected 'bybit' or 'binance'")
