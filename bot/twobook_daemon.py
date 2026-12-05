@@ -809,6 +809,10 @@ class TwoBookDaemon:
         for sym in self.symbols:
             marks[sym] = self.adapter.get_mark_price(sym)
 
+        # 0. Advance local paper matching engine (if PaperAdapter)
+        if hasattr(self.adapter, "on_tick"):
+            self.adapter.on_tick(marks)
+
         # 1. Always reconcile fills & protective stops first
         self.reconcile(marks)
 
@@ -830,6 +834,11 @@ class TwoBookDaemon:
             for sym in self.symbols:
                 if sym not in marks and k1_by_sym[sym]:
                     marks[sym] = float(k1_by_sym[sym][-1]["c"])
+            if hasattr(self.adapter, "on_closed_bar"):
+                for sym in self.symbols:
+                    if k1_by_sym.get(sym):
+                        self.adapter.on_closed_bar(sym, k1_by_sym[sym][-1])
+                self.reconcile(marks)
             if latest_1h_close > int(self._state["e0"]["last_1h_close_ms"]):
                 self._step_e0_closed_bar(k1_by_sym, k4_by_sym, marks, latest_1h_close)
             if latest_1h_close > int(self._state["b4"]["last_1h_close_ms"]):
@@ -862,9 +871,55 @@ class TwoBookDaemon:
 
 
 def _default_symbols_for_exchange(ex_name: str) -> tuple[str, ...]:
-    if ex_name == "bybit":
+    if "bybit" in str(ex_name).lower():
         return ("BTCUSDT", "ETHUSDT")
     return ("BTCUSDC", "ETHUSDC")
+
+
+def _runtime_paths(tag: str | None) -> dict[str, str]:
+    clean = "".join(c for c in str(tag or "").strip() if c.isalnum() or c in "-_")
+    prefix = f"twobook_{clean}" if clean else "twobook"
+    return {
+        "state": os.path.join(RUNTIME_DIR, f"{prefix}_state.json"),
+        "heartbeat": os.path.join(RUNTIME_DIR, f"{prefix}_heartbeat.json"),
+        "trades": os.path.join(RUNTIME_DIR, f"{prefix}_trades.jsonl"),
+        "log": os.path.join(RUNTIME_DIR, f"{prefix}_daemon.log"),
+        "ledger": os.path.join(RUNTIME_DIR, f"{prefix}_ledger.json"),
+    }
+
+
+def _print_compare(runtime_dir: str = RUNTIME_DIR) -> int:
+    if not os.path.isdir(runtime_dir):
+        print("No runtime directory found.")
+        return 1
+    files = sorted(
+        f for f in os.listdir(runtime_dir)
+        if f.startswith("twobook") and f.endswith("_heartbeat.json")
+    )
+    if not files:
+        print("No twobook heartbeat files found.")
+        return 1
+    print(f"{'INSTANCE':<18} {'EXCHANGE':<12} {'PRESET':<12} {'E0_EQ':>10} {'B4_EQ':>10} {'TOT_EQ':>10} {'E0_SLOT':>8} {'B4_SLOT':>8} {'DD(E0/B4)':>12} {'TRADES':>7} {'ERR'}")
+    for fn in files:
+        p = os.path.join(runtime_dir, fn)
+        try:
+            with open(p, encoding="utf-8") as f:
+                hb = json.load(f)
+        except Exception:
+            continue
+        name = fn.replace("_heartbeat.json", "")
+        e0 = hb.get("e0") or {}
+        b4 = hb.get("b4") or {}
+        tot_eq = float(e0.get("equity") or 0) + float(b4.get("equity") or 0)
+        dd_txt = f"{float(e0.get('dd_pct') or 0)*100:.1f}%/{float(b4.get('dd_pct') or 0)*100:.1f}%"
+        tr_txt = f"{int(e0.get('trades') or 0)}+{int(b4.get('trades') or 0)}"
+        print(
+            f"{name:<18} {str(hb.get('exchange') or ''):<12} {str(hb.get('sizing_preset') or ''):<12} "
+            f"{float(e0.get('equity') or 0):10.2f} {float(b4.get('equity') or 0):10.2f} {tot_eq:10.2f} "
+            f"{float(e0.get('slot_usdc') or 0):8.0f} {float(b4.get('slot_usdc') or 0):8.0f} "
+            f"{dd_txt:>12} {tr_txt:>7} {hb.get('last_error') or 'ok'}"
+        )
+    return 0
 
 
 def _print_status(state_path: str, heartbeat_path: str) -> int:
@@ -877,35 +932,48 @@ def _print_status(state_path: str, heartbeat_path: str) -> int:
         st = statefile.load_state(state_path)
         print(json.dumps(st, indent=2, ensure_ascii=False))
         return 0
-    print("No twobook_heartbeat.json or twobook_state.json found yet.")
+    print(f"No heartbeat ({heartbeat_path}) or state ({state_path}) found yet.")
     return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="E0 + B4 two-book forward-testing daemon (Bybit / Binance)")
+    p = argparse.ArgumentParser(description="E0 + B4 two-book forward-testing daemon (Bybit / Binance / Paper)")
     p.add_argument("--env-file", default=None, help="Path to .env file (default config/.env)")
+    p.add_argument("--tag", default=None, help="Instance tag for isolated runtime files (e.g. paper5)")
+    p.add_argument("--paper", action="store_true", help="Paper-only shadow mode (public market data, local ledger, zero exchange orders)")
+    p.add_argument(
+        "--sizing-preset",
+        choices=("fixed", "conservative", "balanced", "aggressive"),
+        default=None,
+        help="Override TWOBOOK_SIZING_PRESET (e.g. balanced for Scheme 5, aggressive for Scheme 7)",
+    )
     p.add_argument("--once", action="store_true", help="Run a single reconciliation + bar evaluation tick and exit")
     p.add_argument("--dry-run", action="store_true", help="Read live market data and log actions without placing orders")
     p.add_argument("--status", action="store_true", help="Print current heartbeat/state summary and exit")
+    p.add_argument("--compare", action="store_true", help="Compare all running twobook instances side-by-side and exit")
     p.add_argument("--poll-sec", type=int, default=None, help="Poll interval seconds (default 15)")
-    p.add_argument("--state-path", default=None, help="Override runtime/twobook_state.json")
+    p.add_argument("--state-path", default=None, help="Override state file path")
     return p
 
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
-    state_path = args.state_path or os.path.join(RUNTIME_DIR, "twobook_state.json")
-    hb_path = os.path.join(RUNTIME_DIR, "twobook_heartbeat.json")
+    if args.compare:
+        return _print_compare(RUNTIME_DIR)
+    paths = _runtime_paths(args.tag)
+    state_path = args.state_path or paths["state"]
+    hb_path = paths["heartbeat"]
     if args.status:
         return _print_status(state_path, hb_path)
 
     env = EX.load_dotenv(args.env_file)
-    adapter = EX.build_adapter(env)
+    paper_mode = bool(args.paper) or str(env.get("TWOBOOK_PAPER") or "0").lower() in ("1", "true", "yes")
+    adapter = EX.build_adapter(env, paper=paper_mode, ledger_path=paths["ledger"])
     raw_syms = env.get("TWOBOOK_SYMBOLS") or ""
     symbols = tuple(s.strip().upper() for s in raw_syms.split(",") if s.strip()) or _default_symbols_for_exchange(
         adapter.exchange_name
     )
-    preset = env.get("TWOBOOK_SIZING_PRESET") or "aggressive"
+    preset = args.sizing_preset or env.get("TWOBOOK_SIZING_PRESET") or "aggressive"
     init_eq = float(env.get("TWOBOOK_INIT_EQUITY_PER_BOOK") or DEFAULT_INIT_EQUITY_PER_BOOK)
     poll_sec = args.poll_sec or int(env.get("TWOBOOK_POLL_SEC") or DEFAULT_POLL_SEC)
     dry_run = bool(args.dry_run) or str(env.get("TWOBOOK_DRY_RUN") or "0").lower() in ("1", "true", "yes")
@@ -917,6 +985,8 @@ def main(argv=None) -> int:
         init_equity_per_book=init_eq,
         state_path=state_path,
         heartbeat_path=hb_path,
+        trades_path=paths["trades"],
+        log_path=paths["log"],
         dry_run=dry_run,
         poll_sec=poll_sec,
     )

@@ -355,6 +355,64 @@ class TestTwoBookDaemonLifecycle(unittest.TestCase):
             reloaded = statefile.read_state_file(st_path)
             self.assertEqual(reloaded["b4"]["positions"]["BTCUSDT"]["sl_cid"], pos["sl_cid"])
 
+    def test_paper_adapter_scheme5_full_fill_stop_and_zero_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            # Build PaperAdapter via factory; verify API keys are stripped even if present in env
+            pa_check = EX.build_adapter(
+                {"EXCHANGE": "bybit", "BYBIT_DEMO_API_KEY": "SHOULD_NOT_BE_USED", "BYBIT_DEMO_API_SECRET": "SECRET"},
+                paper=True,
+                ledger_path=os.path.join(td, "chk_ledger.json"),
+            )
+            self.assertIsInstance(pa_check, EX.PaperAdapter)
+            self.assertEqual(pa_check.exchange_name, "paper:bybit")
+            self.assertEqual(pa_check.market.api_key, "")
+            self.assertEqual(pa_check.market.api_secret, "")
+
+            now_ms = int(time.time() * 1000)
+            k1, k4 = self._make_bars_with_compression(now_ms)
+            market_stub = FakeAdapter({"BTCUSDT": k1}, {"BTCUSDT": k4}, {"BTCUSDT": 50000.0})
+            ledger_path = os.path.join(td, "paper5_ledger.json")
+            paper = EX.PaperAdapter(market_stub, ledger_path=ledger_path, slippage=0.0002, taker_fee=0.0004)
+
+            d = TD.TwoBookDaemon(
+                paper,
+                symbols=("BTCUSDT",),
+                sizing_preset="balanced",  # Scheme 5: 16%/book = 1600 initial slot
+                init_equity_per_book=10_000.0,
+                state_path=os.path.join(td, "paper5_state.json"),
+                heartbeat_path=os.path.join(td, "paper5_hb.json"),
+                trades_path=os.path.join(td, "paper5_trades.jsonl"),
+                log_path=os.path.join(td, "paper5.log"),
+            )
+            # Tick 1: arms OCO stop entries at 1600 slot (Scheme 5)
+            d.tick()
+            self.assertAlmostEqual(d._state["e0"]["sizing"]["last_slot_usdc"], 1600.0)
+            pend = d._state["e0"]["pending"]["BTCUSDT"]
+            self.assertEqual(set(pend.keys()), {"long", "short"})
+            # Zero orders sent to underlying market_stub
+            self.assertEqual(market_stub.calls, [])
+
+            # Tick 2: mark breaks above long trigger -> PaperAdapter fills long with 2bp slippage, daemon cancels short & arms SL
+            market_stub.marks["BTCUSDT"] = 50200.0
+            d.tick()
+            self.assertIn("BTCUSDT", d._state["e0"]["positions"])
+            pos = d._state["e0"]["positions"]["BTCUSDT"]
+            self.assertEqual(pos["side"], "long")
+            self.assertGreater(pos["entry"], 50200.0)  # 2bp adverse slippage applied
+            self.assertTrue(pos["sl_cid"])
+
+            # Tick 3: mark drops below SL -> PaperAdapter fills SL, daemon closes position & logs trade
+            market_stub.marks["BTCUSDT"] = float(pos["sl"]) - 10.0
+            d.tick()
+            self.assertNotIn("BTCUSDT", d._state["e0"]["positions"])
+            self.assertEqual(d._state["e0"]["trade_count"], 1)
+            self.assertEqual(paper.get_positions(), [])
+
+            # Verify tag path isolation helper
+            paths = TD._runtime_paths("paper5")
+            self.assertTrue(paths["state"].endswith("twobook_paper5_state.json"))
+            self.assertTrue(paths["ledger"].endswith("twobook_paper5_ledger.json"))
+
 
 if __name__ == "__main__":
     unittest.main()

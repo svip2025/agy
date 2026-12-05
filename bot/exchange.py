@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from bot import rules as R
+from bot import statefile
 from bot.paths import RUNTIME_DIR, ensure_parent, resolve_config_file
 
 REQ_TIMEOUT = 8
@@ -817,19 +818,430 @@ class BinanceAdapter:
         return {"ok": False, "error": "Binance cancel_algo requires order_id"}
 
 
-def build_adapter(env: dict[str, str] | None = None) -> BybitAdapter | BinanceAdapter:
-    """Factory selecting BybitAdapter or BinanceAdapter from config/.env."""
+# ---------------------------------------------------------------------------
+# Paper Shadow Adapter (public live market data + local atomic order matching)
+# ---------------------------------------------------------------------------
+
+class PaperAdapter:
+    """Zero-exchange-order shadow adapter using official public market data.
+
+    Simulates market fills, conditional STOP_MARKET entries, reduce-only conditional
+    stops, adverse slippage (default 2bp), and taker fees (default 4bp) in a local
+    dual-backup ledger file so TwoBookDaemon runs the exact same execution code path
+    without touching any exchange demo/live account or API keys.
+    """
+
+    def __init__(
+        self,
+        market_adapter: BybitAdapter | BinanceAdapter,
+        *,
+        ledger_path: str,
+        slippage: float = 0.0002,
+        taker_fee: float = 0.0004,
+        settle_coin: str | None = None,
+        initial_wallet: float = 20_000.0,
+    ) -> None:
+        self.market = market_adapter
+        self.exchange_name = f"paper:{market_adapter.exchange_name}"
+        self.ledger_path = ledger_path
+        self.slippage = float(slippage)
+        self.taker_fee = float(taker_fee)
+        self.settle_coin = (settle_coin or getattr(market_adapter, "settle_coin", "USDT")).upper()
+        self.initial_wallet = float(initial_wallet)
+        self._ledger = self._load_ledger()
+
+    def _load_ledger(self) -> dict[str, Any]:
+        if os.path.exists(self.ledger_path) or os.path.exists(statefile.bak_path(self.ledger_path)):
+            return statefile.load_state(self.ledger_path)
+        data = {"seq": 0, "orders": {}, "positions": {}, "marks": {}}
+        statefile.save_state(self.ledger_path, data)
+        return data
+
+    def _save_ledger(self) -> None:
+        statefile.save_state(self.ledger_path, self._ledger)
+
+    def _slipped_px(self, sym: str, pos_side: str, px: float, *, opening: bool) -> float:
+        buying = (pos_side == "long") == opening
+        raw = float(px) * (1.0 + self.slippage if buying else 1.0 - self.slippage)
+        return float(R.fmt_price(raw, sym))
+
+    def _next_oid(self) -> str:
+        self._ledger["seq"] = int(self._ledger.get("seq") or 0) + 1
+        return f"PAPER-{self._ledger['seq']}"
+
+    def _apply_pos_delta(self, sym: str, pos_side: str, qty: float, fill_px: float, *, opening: bool, leverage: int = R.FIXED_LEVERAGE) -> None:
+        key = f"{sym}:{pos_side}"
+        pos = self._ledger["positions"].get(key)
+        if opening:
+            if pos and float(pos["qty"]) > 0:
+                old_q = float(pos["qty"])
+                new_q = old_q + float(qty)
+                pos["entry"] = (float(pos["entry"]) * old_q + float(fill_px) * float(qty)) / new_q
+                pos["qty"] = new_q
+            else:
+                self._ledger["positions"][key] = {
+                    "symbol": sym,
+                    "side": pos_side,
+                    "qty": float(qty),
+                    "entry": float(fill_px),
+                    "leverage": int(leverage),
+                }
+        else:
+            if pos:
+                rem = float(pos["qty"]) - float(qty)
+                step = R.QTY_STEP.get(sym, 0.001)
+                if rem <= step * 0.5:
+                    self._ledger["positions"].pop(key, None)
+                else:
+                    pos["qty"] = rem
+
+    # -- delegated read-only public market data --
+
+    def backoff_remaining(self) -> float:
+        return self.market.backoff_remaining()
+
+    def fetch_symbol_filters(self, symbols: tuple[str, ...] | list[str]) -> dict[str, ExchangeFilter]:
+        return self.market.fetch_symbol_filters(symbols)
+
+    def get_klines(self, sym: str, interval: str, limit: int = 200) -> list[dict[str, Any]]:
+        return self.market.get_klines(sym, interval, limit=limit)
+
+    def get_mark_price(self, sym: str) -> float:
+        px = self.market.get_mark_price(sym)
+        self._ledger["marks"][sym] = float(px)
+        return float(px)
+
+    # -- local paper matching hooks --
+
+    def on_tick(self, marks: dict[str, float]) -> None:
+        """Evaluate open conditional orders against latest live mark prices."""
+        now_ms = int(time.time() * 1000)
+        changed = False
+        self._ledger["marks"].update({k: float(v) for k, v in marks.items()})
+
+        # 1. Check protective reduce_stop orders first
+        for o in list(self._ledger["orders"].values()):
+            if o.get("status") != "OPEN" or o.get("kind") != "reduce_stop":
+                continue
+            sym = o["symbol"]
+            mark = marks.get(sym)
+            if mark is None:
+                continue
+            stop_px = float(o["trigger_price"])
+            side = o["pos_side"]
+            hit = (mark <= stop_px) if side == "long" else (mark >= stop_px)
+            if hit:
+                base_px = min(stop_px, mark) if side == "long" else max(stop_px, mark)
+                fill_px = self._slipped_px(sym, side, base_px, opening=False)
+                qty = float(o["qty"])
+                o["status"] = "FILLED"
+                o["filled_qty"] = qty
+                o["avg_price"] = fill_px
+                o["fee"] = round(qty * fill_px * self.taker_fee, 8)
+                o["updated_ms"] = now_ms
+                self._apply_pos_delta(sym, side, qty, fill_px, opening=False)
+                changed = True
+
+        # 2. Check conditional stop_entry orders (if both OCO sides trigger same tick, pick closest)
+        by_sym: dict[str, list[dict[str, Any]]] = {}
+        for o in self._ledger["orders"].values():
+            if o.get("status") == "OPEN" and o.get("kind") == "stop_entry":
+                by_sym.setdefault(o["symbol"], []).append(o)
+        for sym, olist in by_sym.items():
+            mark = marks.get(sym)
+            if mark is None:
+                continue
+            hits = []
+            for o in olist:
+                trig = float(o["trigger_price"])
+                side = o["pos_side"]
+                if (side == "long" and mark >= trig) or (side == "short" and mark <= trig):
+                    hits.append(o)
+            if not hits:
+                continue
+            hits.sort(key=lambda x: abs(float(x["trigger_price"]) - mark))
+            win = hits[0]
+            trig = float(win["trigger_price"])
+            side = win["pos_side"]
+            base_px = max(trig, mark) if side == "long" else min(trig, mark)
+            fill_px = self._slipped_px(sym, side, base_px, opening=True)
+            qty = float(win["qty"])
+            win["status"] = "FILLED"
+            win["filled_qty"] = qty
+            win["avg_price"] = fill_px
+            win["fee"] = round(qty * fill_px * self.taker_fee, 8)
+            win["updated_ms"] = now_ms
+            self._apply_pos_delta(sym, side, qty, fill_px, opening=True)
+            changed = True
+
+        if changed:
+            self._save_ledger()
+
+    def on_closed_bar(self, sym: str, bar: dict[str, Any]) -> None:
+        """Catch fast intra-hour wicks that crossed an open stop/trigger between poll ticks."""
+        bar_open = float(bar["o"])
+        bar_hi = float(bar["h"])
+        bar_lo = float(bar["l"])
+        bar_close_ms = int(bar["close_t"])
+        changed = False
+
+        # Only consider orders created strictly before this bar closed
+        for o in list(self._ledger["orders"].values()):
+            if o.get("status") != "OPEN" or o.get("symbol") != sym or o.get("kind") != "reduce_stop":
+                continue
+            if int(o.get("created_ms") or 0) >= bar_close_ms:
+                continue
+            stop_px = float(o["trigger_price"])
+            side = o["pos_side"]
+            hit = (bar_lo <= stop_px) if side == "long" else (bar_hi >= stop_px)
+            if hit:
+                base_px = min(stop_px, bar_open) if (side == "long" and bar_open <= stop_px) else (
+                    max(stop_px, bar_open) if (side == "short" and bar_open >= stop_px) else stop_px
+                )
+                fill_px = self._slipped_px(sym, side, base_px, opening=False)
+                qty = float(o["qty"])
+                o["status"] = "FILLED"
+                o["filled_qty"] = qty
+                o["avg_price"] = fill_px
+                o["fee"] = round(qty * fill_px * self.taker_fee, 8)
+                o["updated_ms"] = bar_close_ms
+                self._apply_pos_delta(sym, side, qty, fill_px, opening=False)
+                changed = True
+
+        entry_hits = []
+        for o in self._ledger["orders"].values():
+            if o.get("status") != "OPEN" or o.get("symbol") != sym or o.get("kind") != "stop_entry":
+                continue
+            if int(o.get("created_ms") or 0) >= bar_close_ms:
+                continue
+            trig = float(o["trigger_price"])
+            side = o["pos_side"]
+            if (side == "long" and bar_hi >= trig) or (side == "short" and bar_lo <= trig):
+                entry_hits.append(o)
+        if entry_hits:
+            entry_hits.sort(key=lambda x: abs(float(x["trigger_price"]) - bar_open))
+            win = entry_hits[0]
+            trig = float(win["trigger_price"])
+            side = win["pos_side"]
+            base_px = max(trig, bar_open) if (side == "long" and bar_open >= trig) else (
+                min(trig, bar_open) if (side == "short" and bar_open <= trig) else trig
+            )
+            fill_px = self._slipped_px(sym, side, base_px, opening=True)
+            qty = float(win["qty"])
+            win["status"] = "FILLED"
+            win["filled_qty"] = qty
+            win["avg_price"] = fill_px
+            win["fee"] = round(qty * fill_px * self.taker_fee, 8)
+            win["updated_ms"] = bar_close_ms
+            self._apply_pos_delta(sym, side, qty, fill_px, opening=True)
+            changed = True
+
+        if changed:
+            self._save_ledger()
+
+    # -- local account/order API matching BybitAdapter & BinanceAdapter --
+
+    def get_wallet_balance(self, coin: str | None = None) -> dict[str, Any]:
+        target = (coin or self.settle_coin).upper()
+        return {"coin": target, "wallet": self.initial_wallet, "equity": self.initial_wallet, "available": self.initial_wallet}
+
+    def ensure_symbol_setup(self, sym: str, leverage: int, hedge_mode: bool | None = None) -> dict[str, Any]:
+        return {"symbol": sym, "mode": "paper_hedge", "leverage": int(leverage)}
+
+    def get_positions(self, symbols: tuple[str, ...] | list[str] | None = None) -> list[dict[str, Any]]:
+        wanted = set(symbols) if symbols else None
+        out = []
+        for p in self._ledger["positions"].values():
+            sym = p["symbol"]
+            if wanted is not None and sym not in wanted:
+                continue
+            qty = float(p["qty"])
+            if qty <= 0:
+                continue
+            mark = float(self._ledger["marks"].get(sym) or p["entry"])
+            out.append(
+                {
+                    "symbol": sym,
+                    "side": p["side"],
+                    "qty": qty,
+                    "entry": float(p["entry"]),
+                    "mark": mark,
+                    "unrealized": (mark - float(p["entry"])) * qty if p["side"] == "long" else (float(p["entry"]) - mark) * qty,
+                    "leverage": int(p.get("leverage") or R.FIXED_LEVERAGE),
+                    "position_idx": 1 if p["side"] == "long" else 2,
+                }
+            )
+        return out
+
+    def get_open_orders(self, sym: str) -> list[dict[str, Any]]:
+        return [o for o in self._ledger["orders"].values() if o.get("symbol") == sym and o.get("status") == "OPEN"]
+
+    def get_order_by_cid(self, sym: str, client_order_id: str) -> dict[str, Any]:
+        cid = str(client_order_id)[:36]
+        o = self._ledger["orders"].get(cid)
+        if not o:
+            return {"status": "NOT_FOUND", "client_order_id": cid}
+        return dict(o)
+
+    def place_stop_entry(self, sym: str, pos_side: str, qty: float, trigger_px: float, client_order_id: str) -> dict[str, Any]:
+        cid = str(client_order_id)[:36]
+        if cid in self._ledger["orders"]:
+            o = self._ledger["orders"][cid]
+            return {"ok": True, "order_id": o["order_id"], "client_order_id": cid}
+        oid = self._next_oid()
+        now_ms = int(time.time() * 1000)
+        self._ledger["orders"][cid] = {
+            "status": "OPEN",
+            "order_id": oid,
+            "client_order_id": cid,
+            "symbol": sym,
+            "pos_side": pos_side,
+            "kind": "stop_entry",
+            "qty": float(R.fmt_qty(qty, sym)),
+            "trigger_price": float(R.fmt_price(trigger_px, sym)),
+            "filled_qty": 0.0,
+            "avg_price": 0.0,
+            "fee": 0.0,
+            "reduce_only": False,
+            "created_ms": now_ms,
+            "updated_ms": now_ms,
+        }
+        self._save_ledger()
+        return {"ok": True, "order_id": oid, "client_order_id": cid}
+
+    def place_market_entry(self, sym: str, pos_side: str, qty: float, client_order_id: str) -> dict[str, Any]:
+        cid = str(client_order_id)[:36]
+        if cid in self._ledger["orders"]:
+            o = self._ledger["orders"][cid]
+            return {"ok": True, "order_id": o["order_id"], "client_order_id": cid}
+        oid = self._next_oid()
+        now_ms = int(time.time() * 1000)
+        mark = float(self._ledger["marks"].get(sym) or self.get_mark_price(sym))
+        fill_px = self._slipped_px(sym, pos_side, mark, opening=True)
+        q = float(R.fmt_qty(qty, sym))
+        fee = round(q * fill_px * self.taker_fee, 8)
+        self._ledger["orders"][cid] = {
+            "status": "FILLED",
+            "order_id": oid,
+            "client_order_id": cid,
+            "symbol": sym,
+            "pos_side": pos_side,
+            "kind": "market_entry",
+            "qty": q,
+            "trigger_price": 0.0,
+            "filled_qty": q,
+            "avg_price": fill_px,
+            "fee": fee,
+            "reduce_only": False,
+            "created_ms": now_ms,
+            "updated_ms": now_ms,
+        }
+        self._apply_pos_delta(sym, pos_side, q, fill_px, opening=True)
+        self._save_ledger()
+        return {"ok": True, "order_id": oid, "client_order_id": cid}
+
+    def place_reduce_stop(self, sym: str, pos_side: str, qty: float, stop_px: float, client_order_id: str) -> dict[str, Any]:
+        cid = str(client_order_id)[:36]
+        if cid in self._ledger["orders"]:
+            o = self._ledger["orders"][cid]
+            return {"ok": True, "order_id": o["order_id"], "client_order_id": cid}
+        oid = self._next_oid()
+        now_ms = int(time.time() * 1000)
+        self._ledger["orders"][cid] = {
+            "status": "OPEN",
+            "order_id": oid,
+            "client_order_id": cid,
+            "symbol": sym,
+            "pos_side": pos_side,
+            "kind": "reduce_stop",
+            "qty": float(R.fmt_qty(qty, sym)),
+            "trigger_price": float(R.fmt_price(stop_px, sym)),
+            "filled_qty": 0.0,
+            "avg_price": 0.0,
+            "fee": 0.0,
+            "reduce_only": True,
+            "created_ms": now_ms,
+            "updated_ms": now_ms,
+        }
+        self._save_ledger()
+        return {"ok": True, "order_id": oid, "client_order_id": cid}
+
+    def close_position_market(self, sym: str, pos_side: str, qty: float, client_order_id: str) -> dict[str, Any]:
+        cid = str(client_order_id)[:36]
+        if cid in self._ledger["orders"]:
+            o = self._ledger["orders"][cid]
+            return {"ok": True, "order_id": o["order_id"], "client_order_id": cid}
+        oid = self._next_oid()
+        now_ms = int(time.time() * 1000)
+        mark = float(self._ledger["marks"].get(sym) or self.get_mark_price(sym))
+        fill_px = self._slipped_px(sym, pos_side, mark, opening=False)
+        q = float(R.fmt_qty(qty, sym))
+        fee = round(q * fill_px * self.taker_fee, 8)
+        self._ledger["orders"][cid] = {
+            "status": "FILLED",
+            "order_id": oid,
+            "client_order_id": cid,
+            "symbol": sym,
+            "pos_side": pos_side,
+            "kind": "market_close",
+            "qty": q,
+            "trigger_price": 0.0,
+            "filled_qty": q,
+            "avg_price": fill_px,
+            "fee": fee,
+            "reduce_only": True,
+            "created_ms": now_ms,
+            "updated_ms": now_ms,
+        }
+        self._apply_pos_delta(sym, pos_side, q, fill_px, opening=False)
+        self._save_ledger()
+        return {"ok": True, "order_id": oid, "client_order_id": cid}
+
+    def cancel_order(self, sym: str, *, order_id: str | None = None, client_order_id: str | None = None) -> dict[str, Any]:
+        changed = False
+        now_ms = int(time.time() * 1000)
+        for cid, o in self._ledger["orders"].items():
+            if o.get("status") != "OPEN":
+                continue
+            if (order_id and o.get("order_id") == str(order_id)) or (client_order_id and cid == str(client_order_id)[:36]):
+                o["status"] = "CANCELLED"
+                o["updated_ms"] = now_ms
+                changed = True
+        if changed:
+            self._save_ledger()
+        return {"ok": True}
+
+
+def build_adapter(
+    env: dict[str, str] | None = None,
+    *,
+    paper: bool = False,
+    ledger_path: str | None = None,
+) -> BybitAdapter | BinanceAdapter | PaperAdapter:
+    """Factory selecting BybitAdapter, BinanceAdapter, or PaperAdapter wrapping official market data."""
     cfg = load_dotenv() if env is None else env
     ex = str(cfg.get("EXCHANGE") or "bybit").strip().lower()
     if ex == "bybit":
-        return BybitAdapter(
-            api_key=cfg.get("BYBIT_DEMO_API_KEY") or cfg.get("BYBIT_API_KEY") or "",
-            api_secret=cfg.get("BYBIT_DEMO_API_SECRET") or cfg.get("BYBIT_API_SECRET") or "",
+        base_adapter: BybitAdapter | BinanceAdapter = BybitAdapter(
+            api_key="" if paper else (cfg.get("BYBIT_DEMO_API_KEY") or cfg.get("BYBIT_API_KEY") or ""),
+            api_secret="" if paper else (cfg.get("BYBIT_DEMO_API_SECRET") or cfg.get("BYBIT_API_SECRET") or ""),
             trade_base=cfg.get("BYBIT_BASE") or "https://api-demo.bybit.com",
             market_base=cfg.get("BYBIT_MARKET_BASE") or "https://api.bybit.com",
             settle_coin=cfg.get("BYBIT_SETTLE_COIN") or "USDT",
             hedge_mode=str(cfg.get("BYBIT_HEDGE_MODE") or "true").lower() not in ("0", "false", "no"),
         )
-    if ex == "binance":
-        return BinanceAdapter(settle_coin=cfg.get("BINANCE_SETTLE_COIN") or "USDC")
-    raise ValueError(f"unsupported EXCHANGE={ex!r}; expected 'bybit' or 'binance'")
+    elif ex == "binance":
+        base_adapter = BinanceAdapter(settle_coin=cfg.get("BINANCE_SETTLE_COIN") or "USDC")
+    else:
+        raise ValueError(f"unsupported EXCHANGE={ex!r}; expected 'bybit' or 'binance'")
+
+    if paper:
+        return PaperAdapter(
+            base_adapter,
+            ledger_path=ledger_path or os.path.join(RUNTIME_DIR, "twobook_paper_ledger.json"),
+            slippage=float(cfg.get("PAPER_SLIPPAGE") or 0.0002),
+            taker_fee=float(cfg.get("PAPER_TAKER_FEE") or 0.0004),
+            settle_coin=getattr(base_adapter, "settle_coin", "USDT"),
+            initial_wallet=float(cfg.get("TWOBOOK_INIT_EQUITY_PER_BOOK") or 10_000.0) * 2.0,
+        )
+    return base_adapter
