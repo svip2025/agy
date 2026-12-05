@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import threading
 import time
 import urllib.error
@@ -152,6 +153,8 @@ class BybitAdapter:
         self._synced_at = 0.0
         self._backoff_until = 0.0
         self._backoff_reason = ""
+        self._rl_max_retries = 3
+        self._rl_sleep_fn = time.sleep
         host = (urllib.parse.urlparse(self.trade_base).hostname or "bybit").lower()
         self._backoff_path = backoff_path or os.path.join(RUNTIME_DIR, f"backoff.{host}.json")
         self._load_backoff()
@@ -172,7 +175,7 @@ class BybitAdapter:
     def _save_backoff(self) -> None:
         try:
             ensure_parent(self._backoff_path)
-            tmp = self._backoff_path + ".tmp"
+            tmp = f"{self._backoff_path}.{os.getpid()}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"until": self._backoff_until, "reason": self._backoff_reason}, f)
             os.replace(tmp, self._backoff_path)
@@ -209,6 +212,7 @@ class BybitAdapter:
         signed: bool = True,
         use_market_host: bool = False,
         _retried_ts: bool = False,
+        _rl_attempt: int = 0,
     ) -> dict[str, Any]:
         if signed and self.backoff_remaining() > 0:
             return {"retCode": -429, "retMsg": f"local backoff {self.backoff_remaining():.1f}s: {self._backoff_reason}"}
@@ -266,7 +270,20 @@ class BybitAdapter:
             if method.upper() == "GET":
                 return self._request(method, path, params, signed=signed, use_market_host=use_market_host, _retried_ts=True)
         if rc == 10006:  # too many visits / rate limit
-            self._backoff_until = time.time() + 30.0
+            # Only retry idempotent read-only GET requests with jittered backoff; never auto-resend POST writes.
+            if method.upper() == "GET" and _rl_attempt < self._rl_max_retries:
+                delay = (1.5 * (2 ** _rl_attempt)) + random.uniform(0.3, 1.5)
+                self._rl_sleep_fn(delay)
+                return self._request(
+                    method,
+                    path,
+                    params,
+                    signed=signed,
+                    use_market_host=use_market_host,
+                    _retried_ts=_retried_ts,
+                    _rl_attempt=_rl_attempt + 1,
+                )
+            self._backoff_until = time.time() + 30.0 + random.uniform(0.0, 10.0)
             self._backoff_reason = "retCode 10006 rate limit"
             self._save_backoff()
         return data if isinstance(data, dict) else {"retCode": -1, "retMsg": "non-dict response"}

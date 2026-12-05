@@ -1295,9 +1295,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--slot-usdc", type=float, default=R.SLOT_USDC, help="Fixed slot margin USDC (default 1000; 500 for half-risk)")
     p.add_argument(
         "--sizing-preset",
-        choices=("fixed", "conservative", "balanced", "aggressive"),
+        choices=("fixed", "conservative", "balanced", "aggressive", "aggressive_v2"),
         default="fixed",
-        help="Money-management preset: fixed (default), conservative (2.5%%+brake+skim), balanced (4%%+brake), aggressive (Scheme 7: 5%%+brake).",
+        help="Money-management preset: fixed (default), conservative, balanced (Scheme 5), aggressive (Scheme 7 Base), aggressive_v2 (Scheme 7 Upgraded: 10/20 brake + 50%->30% skim).",
     )
     p.add_argument("--slot-frac", type=float, default=None, help="Override compound slot fraction of single-book equity (e.g. 0.20)")
     p.add_argument("--min-slot", type=float, default=None, help="Min compound slot USDC (default 100)")

@@ -8,7 +8,8 @@ Presets (assuming 10x base leverage & 5% stop => risk per trade = 0.5 * slot_usd
   - fixed        : constant `fixed_slot_usdc` (default 1000 USDC), no compounding.
   - conservative : compound 10% book slot (2.5% total risk/trade) + DD brake + profit skim.
   - balanced     : compound 16% book slot (4.0% total risk/trade) + DD brake.
-  - aggressive   : compound 20% book slot (5.0% total risk/trade) + DD brake (Scheme 7).
+  - aggressive   : compound 20% book slot (5.0% total risk/trade) + 15%/25% DD brake (Scheme 7 Base).
+  - aggressive_v2: compound 20% book slot + 10%/20% DD brake + 50%->30% profit skim (Scheme 7 Upgraded).
 """
 from __future__ import annotations
 
@@ -108,6 +109,17 @@ def preset_config(name: str, **overrides: Any) -> SizingConfig:
             "brake_t2_dd": 0.25,
             "brake_t2_mult": 0.25,
             "skim_step": 0.0,
+        },
+        "aggressive_v2": {
+            "mode": "compound",
+            "slot_frac": 0.20,
+            "use_brake": True,
+            "brake_t1_dd": 0.10,
+            "brake_t1_mult": 0.50,
+            "brake_t2_dd": 0.20,
+            "brake_t2_mult": 0.25,
+            "skim_step": 0.50,
+            "skim_frac": 0.30,
         },
     }
     if key not in presets:

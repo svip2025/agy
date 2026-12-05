@@ -283,6 +283,7 @@ def _parse_twobook_heartbeat(
         "dry_run": data.get("dry_run"),
         "symbols": data.get("symbols") or [],
         "sizing_preset": data.get("sizing_preset"),
+        "b4_mo_roll": bool(data.get("b4_mo_roll", False)),
         "last_error": data.get("last_error") or "",
         "payload": data,
     }
@@ -577,9 +578,11 @@ def _enrich_twobook_book(book_state: dict[str, Any], hb_book: dict[str, Any] | N
     positions_raw = book_state.get("positions") or {}
     positions: list[dict[str, Any]] = []
     total_unrealized = 0.0
-    for sym, pos in positions_raw.items():
+    for pos_key, pos in positions_raw.items():
         if not isinstance(pos, dict):
             continue
+        sym = str(pos.get("symbol") or pos_key)
+        tranche = str(pos.get("tranche") or book_state.get("book") or "")
         side = pos.get("side", "long")
         entry = float(pos.get("entry") or 0.0)
         qty = float(pos.get("qty") or 0.0)
@@ -599,7 +602,9 @@ def _enrich_twobook_book(book_state: dict[str, Any], hb_book: dict[str, Any] | N
             r_mult = None
         positions.append(
             {
+                "pos_key": pos_key,
                 "symbol": sym,
+                "tranche": tranche,
                 "side": side,
                 "entry": entry,
                 "mark": mark,

@@ -3,7 +3,7 @@
 
   const VIEW_META = {
     overview: ["系统总览与健康状态", "监控进程心跳、限频退避、双账本资金与回撤刹车状态"],
-    live: ["实盘持仓与双账本状态", "E0 / B4 独立账本、追踪止损、冷却期及 21.2 兼容视图"],
+    live: ["实盘持仓与双账本状态", "E0 / B4 独立账本、追踪止损、滚仓与冷却期监控"],
     logs: ["实时日志流中心", "支持 SSE 实时增量追踪、级别着色与关键词/正则检索"],
     backtests: ["回测分析与多方案对比", "资金曲线、水下回撤、多组归一化叠加与本地 K 线交易复盘"],
   };
@@ -258,29 +258,35 @@
       .map((tb) => {
         const title = tb.id && tb.id !== "twobook" ? `E0 + B4 · ${tb.tag || tb.id}` : "E0 + B4 双账本引擎";
         const sub = tb.id && tb.id !== "twobook" ? `bot.twobook_daemon (--tag ${tb.tag || tb.id})` : "bot.twobook_daemon";
+        const presetLabel = `${tb.sizing_preset || "-"}${tb.b4_mo_roll ? " + MoRoll" : ""}`;
         return renderProcessCard(title, sub, tb, [
           ["心跳延迟", tb.age_sec != null ? `${tb.age_sec}s` : "--"],
           ["运行时长", fmtDuration(tb.uptime_sec)],
           ["交易所 / 模式", tb.exchange ? `${tb.exchange}${tb.dry_run ? " (DRY)" : ""}` : "--"],
-          ["Ticks / Preset", tb.ticks != null ? `${tb.ticks} · ${tb.sizing_preset || "-"}` : "--"],
+          ["Ticks / Preset", tb.ticks != null ? `${tb.ticks} · ${presetLabel}` : "--"],
         ]);
       })
       .join("");
 
-    $("overview-process-grid").innerHTML =
-      tbCardsHtml +
-      renderProcessCard("21.2 模拟盘守护进程", "bot.daemon", dm, [
-        ["心跳延迟", dm.age_sec != null ? `${dm.age_sec}s` : "--"],
-        ["PID 存活", dm.pid ? `${dm.pid} (${dm.pid_alive ? "活" : "死"})` : "--"],
-        ["当前阶段", dm.stage || "--"],
-        ["心跳源", dm.source || "--"],
-      ]) +
-      renderProcessCard("只读行情观测循环", "bot.observe", ob, [
-        ["心跳延迟", ob.age_sec != null ? `${ob.age_sec}s` : "--"],
-        ["PID 存活", ob.pid ? `${ob.pid} (${ob.pid_alive ? "活" : "死"})` : "--"],
-        ["当前阶段", ob.stage || "--"],
-        ["心跳源", ob.source || "--"],
-      ]);
+    const legacyCardsHtml =
+      (dm && dm.status && dm.status !== "offline"
+        ? renderProcessCard("21.2 模拟盘守护进程", "bot.daemon", dm, [
+            ["心跳延迟", dm.age_sec != null ? `${dm.age_sec}s` : "--"],
+            ["PID 存活", dm.pid ? `${dm.pid} (${dm.pid_alive ? "活" : "死"})` : "--"],
+            ["当前阶段", dm.stage || "--"],
+            ["心跳源", dm.source || "--"],
+          ])
+        : "") +
+      (ob && ob.status && ob.status !== "offline"
+        ? renderProcessCard("只读行情观测循环", "bot.observe", ob, [
+            ["心跳延迟", ob.age_sec != null ? `${ob.age_sec}s` : "--"],
+            ["PID 存活", ob.pid ? `${ob.pid} (${ob.pid_alive ? "活" : "死"})` : "--"],
+            ["当前阶段", ob.stage || "--"],
+            ["心跳源", ob.source || "--"],
+          ])
+        : "");
+
+    $("overview-process-grid").innerHTML = tbCardsHtml + legacyCardsHtml;
 
     // TwoBook Equity & Brake Panel (+ Multi-instance A/B comparison table)
     const allInst = getTwobookInstances().filter((x) => x && x.available && x.combined);
@@ -442,7 +448,7 @@
     return `
       <div class="kpi-card">
         <div class="proc-top" style="margin-bottom:8px;">
-          <span class="${accent}" style="font-weight:650;font-size:12.5px;">${esc(title)}</span>
+          <span class="${accent}" style="font-weight:650;font-size:14.5px;">${esc(title)}</span>
           <span class="pill ${brakeCls}">Brake ${b.brake_mult}x</span>
         </div>
         <div class="proc-meta">
@@ -640,19 +646,24 @@
       renderLiveTrades();
     }
 
-    // Legacy 21.2 pane
+    // Legacy 21.2 pane (only show tab when runtime/state.json actually exists)
     const leg = live.legacy;
-    if (!leg || !leg.available || !leg.state) {
-      $("live-legacy-body").innerHTML = `
-        <div class="empty-state">
-          <strong>未检测到 runtime/state.json</strong>
-          该页签用于兼容查看 <code>RULES_v2026-11-21.2</code> 单账本守护进程（<code>bot.daemon</code>）状态。
-        </div>`;
+    const hasLegacy = Boolean(leg && leg.available && leg.state);
+    const legacyTabBtn = document.querySelector('#view-live .subtab[data-live-tab="legacy"]');
+    const liveSubtabs = document.querySelector("#view-live .subtabs");
+    if (legacyTabBtn) legacyTabBtn.style.display = hasLegacy ? "" : "none";
+    if (liveSubtabs) liveSubtabs.style.display = hasLegacy ? "" : "none";
+    if (!hasLegacy) {
+      $("live-twobook-pane").hidden = false;
+      $("live-legacy-pane").hidden = true;
+    }
+    if (!hasLegacy) {
+      $("live-legacy-body").innerHTML = "";
     } else {
       const s = leg.state;
       $("live-legacy-body").innerHTML = `
         <div class="kpi-grid">
-          <div class="kpi-card"><div class="kpi-label">规则版本</div><div class="kpi-value" style="font-size:14px;">${esc(s.rules || "--")}</div><div class="kpi-sub">${esc(s.daemon || "--")}</div></div>
+          <div class="kpi-card"><div class="kpi-label">规则版本</div><div class="kpi-value" style="font-size:16px;">${esc(s.rules || "--")}</div><div class="kpi-sub">${esc(s.daemon || "--")}</div></div>
           <div class="kpi-card"><div class="kpi-label">账户权益</div><div class="kpi-value">${fmtNum(s.equity)}</div><div class="kpi-sub">初始 ${fmtNum(s.start)}</div></div>
           <div class="kpi-card"><div class="kpi-label">未实现盈亏</div><div class="kpi-value ${clsSign(s.unrealized)}">${fmtSigned(s.unrealized)}</div><div class="kpi-sub">已实现 ${fmtSigned(s.realized_approx)}</div></div>
           <div class="kpi-card"><div class="kpi-label">仓位槽位</div><div class="kpi-value">${s.slots_used || 0}</div><div class="kpi-sub">Slot ${fmtNum(s.slot_usdc, 0)}</div></div>
@@ -660,11 +671,11 @@
         <div class="grid grid-2">
           <div>
             <div class="chart-title" style="margin-bottom:6px;">持仓（${(s.positions || []).length}） / 条件单（${(s.algo_open || []).length}）</div>
-            <pre class="mono" style="background:#080b10;padding:10px;border-radius:6px;overflow:auto;max-height:260px;font-size:11.5px;">${esc(JSON.stringify({ positions: s.positions, algo_open: s.algo_open }, null, 2))}</pre>
+            <pre class="mono" style="background:#080b10;padding:10px;border-radius:6px;overflow:auto;max-height:260px;font-size:13.5px;">${esc(JSON.stringify({ positions: s.positions, algo_open: s.algo_open }, null, 2))}</pre>
           </div>
           <div>
             <div class="chart-title" style="margin-bottom:6px;">计划 Plans / 保护 Protections / 失效结构</div>
-            <pre class="mono" style="background:#080b10;padding:10px;border-radius:6px;overflow:auto;max-height:260px;font-size:11.5px;">${esc(JSON.stringify({ plans: s.plans, protections: s.protections, invalidated: s.invalidated_structures }, null, 2))}</pre>
+            <pre class="mono" style="background:#080b10;padding:10px;border-radius:6px;overflow:auto;max-height:260px;font-size:13.5px;">${esc(JSON.stringify({ plans: s.plans, protections: s.protections, invalidated: s.invalidated_structures }, null, 2))}</pre>
           </div>
         </div>
       `;
@@ -1234,9 +1245,9 @@
     $("kline-trade-strip").innerHTML = `
       <div class="kpi-card"><div class="kpi-label">入场价</div><div class="kpi-value cyan">${fmtNum(trade.entry_px, 2)}</div></div>
       <div class="kpi-card"><div class="kpi-label">出场价</div><div class="kpi-value violet">${fmtNum(trade.exit_px, 2)}</div></div>
-      <div class="kpi-card"><div class="kpi-label">初始 / 最终 SL</div><div class="kpi-value warn" style="font-size:13.5px;">${fmtNum(trade.initial_sl, 2)} / ${fmtNum(trade.final_sl, 2)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">初始 / 最终 SL</div><div class="kpi-value warn" style="font-size:15.5px;">${fmtNum(trade.initial_sl, 2)} / ${fmtNum(trade.final_sl, 2)}</div></div>
       <div class="kpi-card"><div class="kpi-label">净盈亏</div><div class="kpi-value ${clsSign(trade.net_pnl)}">${fmtSigned(trade.net_pnl)}</div></div>
-      <div class="kpi-card"><div class="kpi-label">退出 / 阶段</div><div class="kpi-value" style="font-size:13.5px;">${esc(trade.exit_reason || "-")} · ${esc(trade.trail_stage || "-")}</div></div>
+      <div class="kpi-card"><div class="kpi-label">退出 / 阶段</div><div class="kpi-value" style="font-size:15.5px;">${esc(trade.exit_reason || "-")} · ${esc(trade.trail_stage || "-")}</div></div>
     `;
     await loadKlineForModal();
   }

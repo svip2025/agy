@@ -56,6 +56,7 @@ class FakeAdapter:
         return {"coin": "USDT", "wallet": 50_000.0, "equity": 50_000.0, "available": 50_000.0}
 
     def get_klines(self, sym, interval, limit=200):
+        self.calls.append(("get_klines", sym, interval, limit))
         src = self.k1_map[sym] if interval == "1h" else self.k4_map[sym]
         return list(src[-limit:])
 
@@ -210,6 +211,44 @@ class TestBybitAndFactory(unittest.TestCase):
         self.assertIsInstance(b, EX.BybitAdapter)
         bn = EX.build_adapter({"EXCHANGE": "binance"})
         self.assertIsInstance(bn, EX.BinanceAdapter)
+
+    def test_bybit_rate_limit_10006_retries_get_only_never_post(self):
+        with tempfile.TemporaryDirectory() as td:
+            bp = os.path.join(td, "backoff.json")
+            ad = EX.BybitAdapter("KEY", "SEC", backoff_path=bp)
+            ad._synced_at = time.time()
+            sleeps: list[float] = []
+            ad._rl_sleep_fn = sleeps.append
+
+            responses = [
+                json.dumps({"retCode": 10006, "retMsg": "Too many visits"}),
+                json.dumps({"retCode": 10006, "retMsg": "Too many visits"}),
+                json.dumps({"retCode": 0, "retMsg": "OK", "result": {"list": []}}),
+            ]
+            orig_urlopen = EX._urlopen_deadline
+            try:
+                EX._urlopen_deadline = lambda req, **kw: (responses.pop(0), {})
+                res = ad._request("GET", "/v5/market/kline", {"category": "linear"}, signed=False, use_market_host=True)
+                self.assertEqual(res["retCode"], 0)
+                self.assertEqual(len(sleeps), 2)
+                self.assertEqual(ad.backoff_remaining(), 0.0)
+
+                # POST must NEVER auto-retry on 10006
+                sleeps.clear()
+                post_calls = []
+
+                def fake_post(req, **kw):
+                    post_calls.append(req.get_method())
+                    return (json.dumps({"retCode": 10006, "retMsg": "Too many visits"}), {})
+
+                EX._urlopen_deadline = fake_post
+                res_post = ad._request("POST", "/v5/order/create", {"symbol": "BTCUSDT"}, signed=True)
+                self.assertEqual(res_post["retCode"], 10006)
+                self.assertEqual(len(post_calls), 1)
+                self.assertEqual(len(sleeps), 0)
+                self.assertGreater(ad.backoff_remaining(), 0.0)
+            finally:
+                EX._urlopen_deadline = orig_urlopen
 
 
 class TestTwoBookDaemonLifecycle(unittest.TestCase):
@@ -389,12 +428,14 @@ class TestTwoBookDaemonLifecycle(unittest.TestCase):
             self.assertAlmostEqual(d._state["e0"]["sizing"]["last_slot_usdc"], 1600.0)
             pend = d._state["e0"]["pending"]["BTCUSDT"]
             self.assertEqual(set(pend.keys()), {"long", "short"})
-            # Zero orders sent to underlying market_stub
-            self.assertEqual(market_stub.calls, [])
+            # Zero order writes sent to underlying market_stub (only read-only get_klines)
+            self.assertEqual([c for c in market_stub.calls if c[0] != "get_klines"], [])
 
-            # Tick 2: mark breaks above long trigger -> PaperAdapter fills long with 2bp slippage, daemon cancels short & arms SL
+            # Tick 2 (same hour): mid-hour kline guard skips redundant get_klines calls while still filling on mark
+            market_stub.calls.clear()
             market_stub.marks["BTCUSDT"] = 50200.0
             d.tick()
+            self.assertEqual([c for c in market_stub.calls if c[0] == "get_klines"], [])
             self.assertIn("BTCUSDT", d._state["e0"]["positions"])
             pos = d._state["e0"]["positions"]["BTCUSDT"]
             self.assertEqual(pos["side"], "long")
@@ -412,6 +453,100 @@ class TestTwoBookDaemonLifecycle(unittest.TestCase):
             paths = TD._runtime_paths("paper5")
             self.assertTrue(paths["state"].endswith("twobook_paper5_state.json"))
             self.assertTrue(paths["ledger"].endswith("twobook_paper5_ledger.json"))
+
+    def test_aggressive_v2_fixed_slot_and_b4_mo_rolling_lifecycle(self):
+        from bot import sizing as SZ
+        from web import data as WDATA
+
+        # 1. Preset checks
+        cfg_v2 = SZ.preset_config("aggressive_v2")
+        self.assertEqual(cfg_v2.slot_frac, 0.20)
+        self.assertEqual(cfg_v2.brake_t1_dd, 0.10)
+        self.assertEqual(cfg_v2.brake_t2_dd, 0.20)
+        self.assertEqual(cfg_v2.skim_step, 0.50)
+        self.assertEqual(cfg_v2.skim_frac, 0.30)
+
+        cfg_5k = SZ.preset_config("fixed", fixed_slot_usdc=5000.0)
+        self.assertEqual(cfg_5k.mode, "fixed")
+        self.assertEqual(cfg_5k.fixed_slot_usdc, 5000.0)
+
+        # 2. B4 Mo rolling lifecycle (standard constant-leverage version)
+        with tempfile.TemporaryDirectory() as td:
+            now_ms = int(time.time() * 1000)
+            k1, k4 = self._make_bars_with_compression(now_ms)
+            ad = FakeAdapter({"BTCUSDT": k1}, {"BTCUSDT": k4}, {"BTCUSDT": 50000.0})
+            st_path = os.path.join(td, "state.json")
+            d = TD.TwoBookDaemon(
+                ad,
+                symbols=("BTCUSDT",),
+                sizing_preset="aggressive_v2",
+                init_equity_per_book=10_000.0,
+                state_path=st_path,
+                heartbeat_path=os.path.join(td, "hb.json"),
+                trades_path=os.path.join(td, "trades.jsonl"),
+                log_path=os.path.join(td, "daemon.log"),
+                b4_mo_roll=True,
+                b4_roll_house_money=False,
+            )
+            d.bootstrap()
+
+            # Inject an open core B4 short at 50,000 (0.4 BTC -> 20,000 notional = 2.0x on 10,000 eq)
+            core_sl_cid = "B4S_BTC_S_1_5250000"
+            ad.orders[core_sl_cid] = {"status": "OPEN", "order_id": "201", "client_order_id": core_sl_cid, "symbol": "BTCUSDT", "qty": 0.4, "trigger_price": 52500.0}
+            ad.positions_list.append({"symbol": "BTCUSDT", "side": "short", "qty": 0.4, "entry": 50000.0})
+            d._state["b4"]["positions"]["BTCUSDT"] = {
+                "symbol": "BTCUSDT",
+                "tranche": "B4",
+                "side": "short",
+                "entry": 50000.0,
+                "qty": 0.4,
+                "leverage": 10,
+                "sl": 52500.0,
+                "initial_sl": 52500.0,
+                "opened_ms": now_ms - 3600_000,
+                "entry_fee": 8.0,
+                "hh_since_entry": 50000.0,
+                "ll_since_entry": 50000.0,
+                "sl_cid": core_sl_cid,
+                "sl_order_id": "201",
+                "trail_stage": "initial",
+                "core_init_qty": 0.4,
+                "core_init_lev": 2.0,
+                "last_roll_px": 50000.0,
+                "roll_count": 0,
+            }
+
+            # Move only -5% (47,500) -> below 10% step, MUST NOT roll
+            ad.marks["BTCUSDT"] = 47500.0
+            d._maybe_b4_mo_roll("BTCUSDT", ad.marks, now_ms)
+            self.assertNotIn("BTCUSDT#R1", d._state["b4"]["positions"])
+
+            # Move -10% (45,000) -> triggers Roll #1 (+25% = 0.1 BTC isolated add-on, 5% SL = 47,250)
+            ad.marks["BTCUSDT"] = 45000.0
+            d._maybe_b4_mo_roll("BTCUSDT", ad.marks, now_ms + 1000)
+            self.assertIn("BTCUSDT#R1", d._state["b4"]["positions"])
+            r1 = d._state["b4"]["positions"]["BTCUSDT#R1"]
+            self.assertEqual(r1["tranche"], "B4_R1")
+            self.assertAlmostEqual(r1["qty"], 0.1)
+            self.assertAlmostEqual(r1["sl"], 47250.0)
+            self.assertTrue(r1["sl_cid"])
+            self.assertEqual(ad.orders[r1["sl_cid"]]["status"], "OPEN")
+            self.assertEqual(d._state["b4"]["positions"]["BTCUSDT"]["roll_count"], 1)
+
+            # Web UI enrichment sees both core & rolled tranche with live marks
+            enriched = WDATA._enrich_twobook_book(d._state["b4"], None, ad.marks)
+            self.assertEqual(len(enriched["positions"]), 2)
+            self.assertEqual({p["tranche"] for p in enriched["positions"]}, {"B4", "B4_R1"})
+
+            # Simulate R1 stopout ONLY -> core stays open, NO cooldown set
+            ad.orders[r1["sl_cid"]].update({"status": "FILLED", "avg_price": 47250.0, "filled_qty": 0.1, "fee": 1.9, "updated_ms": now_ms + 2000})
+            ad.positions_list = [{"symbol": "BTCUSDT", "side": "short", "qty": 0.4, "entry": 50000.0}]
+            ad.marks["BTCUSDT"] = 47300.0
+            d.reconcile(ad.marks)
+            self.assertNotIn("BTCUSDT#R1", d._state["b4"]["positions"])
+            self.assertIn("BTCUSDT", d._state["b4"]["positions"])
+            self.assertEqual(d._state["b4"]["cooldowns"], {})
+            self.assertEqual(d._state["b4"]["trade_count"], 1)
 
 
 if __name__ == "__main__":

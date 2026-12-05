@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
+import math
 import os
+import random
 import signal
 import sys
 import time
@@ -61,7 +64,8 @@ def _gross_pnl(side: str, entry: float, exit_px: float, qty: float) -> float:
 
 def _book_unrealized(positions: dict[str, dict[str, Any]], marks: dict[str, float]) -> float:
     u = 0.0
-    for sym, pos in positions.items():
+    for pos_key, pos in positions.items():
+        sym = str(pos.get("symbol") or pos_key)
         m = marks.get(sym)
         if m is not None and m > 0:
             u += _gross_pnl(pos["side"], float(pos["entry"]), float(m), float(pos["qty"]))
@@ -117,6 +121,7 @@ class TwoBookDaemon:
         symbols: tuple[str, ...],
         sizing_preset: str = "aggressive",
         sizing_cfg: SZ.SizingConfig | None = None,
+        fixed_slot_usdc: float | None = None,
         init_equity_per_book: float = DEFAULT_INIT_EQUITY_PER_BOOK,
         state_path: str | None = None,
         heartbeat_path: str | None = None,
@@ -124,11 +129,16 @@ class TwoBookDaemon:
         log_path: str | None = None,
         dry_run: bool = False,
         poll_sec: int = DEFAULT_POLL_SEC,
+        b4_mo_roll: bool = False,
+        b4_roll_step_pct: float = 0.10,
+        b4_roll_add_frac: float = 0.25,
+        b4_roll_max: int = 2,
+        b4_roll_house_money: bool = False,
     ) -> None:
         self.adapter = adapter
         self.symbols = tuple(symbols)
         self.sizing_preset = sizing_preset
-        self.sizing_cfg = sizing_cfg or SZ.preset_config(sizing_preset)
+        self.sizing_cfg = sizing_cfg or SZ.preset_config(sizing_preset, fixed_slot_usdc=fixed_slot_usdc)
         self.init_equity_per_book = float(init_equity_per_book)
         self.state_path = state_path or os.path.join(RUNTIME_DIR, "twobook_state.json")
         self.heartbeat_path = heartbeat_path or os.path.join(RUNTIME_DIR, "twobook_heartbeat.json")
@@ -136,11 +146,20 @@ class TwoBookDaemon:
         self.log_path = log_path or os.path.join(RUNTIME_DIR, "twobook_daemon.log")
         self.dry_run = bool(dry_run)
         self.poll_sec = max(5, int(poll_sec))
+        self.b4_mo_roll = bool(b4_mo_roll)
+        self.b4_roll_step_pct = float(b4_roll_step_pct)
+        self.b4_roll_add_frac = float(b4_roll_add_frac)
+        self.b4_roll_max = int(b4_roll_max)
+        self.b4_roll_house_money = bool(b4_roll_house_money)
         self.started_at = time.time()
         self.tick_count = 0
         self.last_error = ""
         self._stop = False
         self._filters_installed = False
+        # Deterministic per-instance slot + jitter (3..19s past 1H close) so multi-instance VPS daemons never collide
+        inst_hash = int(hashlib.md5(os.path.basename(self.state_path).encode("utf-8")).hexdigest()[:8], 16)
+        self._kline_stagger_ms = (inst_hash % 5) * 3_500 + random.randint(2_500, 4_500)
+        self._kline_pause_sec = 0.25
         self._state = self._load_or_init_state()
 
     # -- logging & persistence --
@@ -166,10 +185,21 @@ class TwoBookDaemon:
     def _load_or_init_state(self) -> dict[str, Any]:
         if os.path.exists(self.state_path) or os.path.exists(statefile.bak_path(self.state_path)):
             st = statefile.load_state(self.state_path, log=self.log)
+            changed = False
             # Ensure both book sections exist if upgrading
             for key, label in (("e0", "E0"), ("b4", "B4")):
                 if key not in st:
                     st[key] = _fresh_book_state(label, self.init_equity_per_book, self.sizing_cfg)
+                    changed = True
+            cfg_dict = self.sizing_cfg.to_dict()
+            if st.get("sizing_preset") != self.sizing_preset or st.get("sizing_config") != cfg_dict or st.get("b4_mo_roll") != self.b4_mo_roll:
+                st["sizing_preset"] = self.sizing_preset
+                st["sizing_config"] = cfg_dict
+                st["b4_mo_roll"] = self.b4_mo_roll
+                changed = True
+            if changed:
+                st["updated_at"] = _now_iso()
+                statefile.save_state(self.state_path, st, log=self.log)
             return st
         st = _fresh_state(
             getattr(self.adapter, "exchange_name", "unknown"),
@@ -178,6 +208,7 @@ class TwoBookDaemon:
             self.sizing_preset,
             self.sizing_cfg,
         )
+        st["b4_mo_roll"] = self.b4_mo_roll
         statefile.save_state(self.state_path, st, log=self.log)
         return st
 
@@ -198,6 +229,7 @@ class TwoBookDaemon:
             "dry_run": self.dry_run,
             "symbols": list(self.symbols),
             "sizing_preset": self.sizing_preset,
+            "b4_mo_roll": self.b4_mo_roll,
             "marks": marks,
             "e0": {
                 "wallet": round(float(e0_s["wallet"]), 4),
@@ -285,24 +317,27 @@ class TwoBookDaemon:
     def _arm_or_amend_sl(
         self,
         book_key: str,
-        sym: str,
+        pos_key: str,
         pos: dict[str, Any],
         new_sl: float,
         mark: float,
         reason: str,
     ) -> bool:
         bs = self._state[book_key]
+        sym = str(pos.get("symbol") or pos_key)
+        tranche = str(pos.get("tranche") or bs["book"])
         side = pos["side"]
         qty = float(pos["qty"])
         # If mark already crossed new_sl, close immediately via market order
         if R.sl_through_mark(side, new_sl, mark):
-            self.log(f"{bs['book']} {sym} {side} SL_THROUGH_MARK sl={new_sl} mark={mark} -> MARKET CLOSE ({reason})")
+            self.log(f"{tranche} {sym} {side} SL_THROUGH_MARK sl={new_sl} mark={mark} -> MARKET CLOSE ({reason})")
             if self.dry_run:
-                self._finalize_closed_position(book_key, sym, mark, int(time.time() * 1000), f"dry_{reason}_market", 0.0)
+                self._finalize_closed_position(book_key, pos_key, mark, int(time.time() * 1000), f"dry_{reason}_market", 0.0)
                 return True
             old_oid = pos.get("sl_order_id")
             old_cid = pos.get("sl_cid")
-            cid = _cid(f"{bs['book']}X", sym, side, int(time.time()))
+            bs["sl_seq"] = int(bs.get("sl_seq") or 0) + 1
+            cid = _cid(f"{bs['book']}X", sym, side, bs["sl_seq"], int(time.time()) % 100000)
             r = self.adapter.close_position_market(sym, side, qty, cid)
             if r.get("ok"):
                 if old_oid or old_cid:
@@ -310,9 +345,9 @@ class TwoBookDaemon:
                 info = self.adapter.get_order_by_cid(sym, cid)
                 fill_px = float(info.get("avg_price") or mark)
                 fee = float(info.get("fee") or (qty * fill_px * DEFAULT_TAKER_FEE_EST))
-                self._finalize_closed_position(book_key, sym, fill_px, int(time.time() * 1000), f"{reason}_market", fee)
+                self._finalize_closed_position(book_key, pos_key, fill_px, int(time.time() * 1000), f"{reason}_market", fee)
                 return True
-            self.log(f"{bs['book']} {sym} ERROR market close failed: {r}")
+            self.log(f"{tranche} {sym} ERROR market close failed: {r}")
             return False
 
         bs["sl_seq"] = int(bs.get("sl_seq") or 0) + 1
@@ -322,7 +357,7 @@ class TwoBookDaemon:
         old_sl = pos.get("sl")
 
         if self.dry_run:
-            self.log(f"[DRY] {bs['book']} {sym} {side} SL {old_sl} -> {new_sl} ({reason}) cid={new_cid}")
+            self.log(f"[DRY] {tranche} {sym} {side} SL {old_sl} -> {new_sl} ({reason}) cid={new_cid}")
             pos["sl"] = float(new_sl)
             pos["sl_cid"] = new_cid
             pos["sl_order_id"] = "dry"
@@ -333,34 +368,36 @@ class TwoBookDaemon:
         # STRICT ORDER: place new SL FIRST; only cancel old SL after new SL succeeds.
         placed = self.adapter.place_reduce_stop(sym, side, qty, new_sl, new_cid)
         if not placed.get("ok"):
-            self.log(f"{bs['book']} {sym} ERROR place_reduce_stop failed (keeping old SL {old_sl}): {placed}")
+            self.log(f"{tranche} {sym} ERROR place_reduce_stop failed (keeping old SL {old_sl}): {placed}")
             return False
         new_oid = placed.get("order_id") or ""
         if (old_oid or old_cid) and old_cid != new_cid:
             cres = self.adapter.cancel_order(sym, order_id=old_oid, client_order_id=old_cid)
             if not cres.get("ok"):
-                self.log(f"{bs['book']} {sym} WARN cancel old SL ({old_oid}/{old_cid}) returned: {cres}")
+                self.log(f"{tranche} {sym} WARN cancel old SL ({old_oid}/{old_cid}) returned: {cres}")
         pos["sl"] = float(new_sl)
         pos["sl_cid"] = placed.get("client_order_id") or new_cid
         pos["sl_order_id"] = new_oid
         pos["trail_stage"] = reason
         self._save()
-        self.log(f"{bs['book']} {sym} {side} SL armed {old_sl} -> {new_sl} ({reason}) oid={new_oid}")
+        self.log(f"{tranche} {sym} {side} SL armed {old_sl} -> {new_sl} ({reason}) oid={new_oid}")
         return True
 
     def _finalize_closed_position(
         self,
         book_key: str,
-        sym: str,
+        pos_key: str,
         exit_px: float,
         exit_ms: int,
         reason: str,
         exit_fee: float,
     ) -> None:
         bs = self._state[book_key]
-        pos = bs["positions"].pop(sym, None)
+        pos = bs["positions"].pop(pos_key, None)
         if not pos:
             return
+        sym = str(pos.get("symbol") or pos_key)
+        tranche = str(pos.get("tranche") or bs["book"])
         entry = float(pos["entry"])
         qty = float(pos["qty"])
         side = pos["side"]
@@ -373,11 +410,12 @@ class TwoBookDaemon:
         bs["trade_count"] = int(bs["trade_count"]) + 1
         if net > 0:
             bs["wins"] = int(bs["wins"]) + 1
-        if book_key == "b4":
+        if book_key == "b4" and tranche == "B4":
             bs["cooldowns"][f"{sym}:{side}"] = EB.b4_next_eligible(exit_ms)
         rec = {
             "time": _now_iso(),
             "book": bs["book"],
+            "tranche": tranche,
             "symbol": sym,
             "side": side,
             "entry_px": entry,
@@ -396,7 +434,7 @@ class TwoBookDaemon:
         self._append_trade(rec)
         self._save()
         self.log(
-            f"{bs['book']} CLOSED {sym} {side} {entry}->{exit_px} qty={qty} "
+            f"{tranche} CLOSED {sym} {side} {entry}->{exit_px} qty={qty} "
             f"net={net:+.2f} reason={reason} wallet={bs['wallet']:.2f}"
         )
 
@@ -477,7 +515,9 @@ class TwoBookDaemon:
         # 3. Reconcile open positions & protective stops across E0 and B4
         for book_key in ("e0", "b4"):
             bs = self._state[book_key]
-            for sym, pos in list(bs["positions"].items()):
+            for pos_key, pos in list(bs["positions"].items()):
+                sym = str(pos.get("symbol") or pos_key)
+                tranche = str(pos.get("tranche") or bs["book"])
                 side = pos["side"]
                 mark = marks.get(sym, float(pos["entry"]))
                 sl_cid = pos.get("sl_cid")
@@ -488,29 +528,30 @@ class TwoBookDaemon:
                         exit_px = float(info.get("avg_price") or pos["sl"])
                         exit_fee = float(info.get("fee") or (float(pos["qty"]) * exit_px * DEFAULT_TAKER_FEE_EST))
                         exit_ms = int(info.get("updated_ms") or now_ms)
-                        self._finalize_closed_position(book_key, sym, exit_px, exit_ms, "sl_filled", exit_fee)
+                        self._finalize_closed_position(book_key, pos_key, exit_px, exit_ms, "sl_filled", exit_fee)
                         continue
                     if st == "OPEN":
                         continue
                     # CANCELLED or NOT_FOUND -> check if exchange still holds position
                     if ex_pos_qty.get((sym, side), 0.0) <= 0.0:
-                        self.log(f"{bs['book']} {sym} {side} SL {sl_cid} is {st} and exchange pos=0 -> reconciling closed")
-                        self._finalize_closed_position(book_key, sym, mark, now_ms, "reconciled_flat", 0.0)
+                        self.log(f"{tranche} {sym} {side} SL {sl_cid} is {st} and exchange pos=0 -> reconciling closed")
+                        self._finalize_closed_position(book_key, pos_key, mark, now_ms, "reconciled_flat", 0.0)
                         continue
-                    self.log(f"{bs['book']} {sym} {side} MISSING SL ({st}) while pos open -> re-arming SL={pos['sl']}")
-                    self._arm_or_amend_sl(book_key, sym, pos, float(pos["sl"]), mark, "rearm_sl")
+                    self.log(f"{tranche} {sym} {side} MISSING SL ({st}) while pos open -> re-arming SL={pos['sl']}")
+                    self._arm_or_amend_sl(book_key, pos_key, pos, float(pos["sl"]), mark, "rearm_sl")
                 else:
                     if ex_pos_qty.get((sym, side), 0.0) <= 0.0:
-                        self.log(f"{bs['book']} {sym} {side} has no SL and exchange pos=0 -> reconciling closed")
-                        self._finalize_closed_position(book_key, sym, mark, now_ms, "reconciled_flat", 0.0)
+                        self.log(f"{tranche} {sym} {side} has no SL and exchange pos=0 -> reconciling closed")
+                        self._finalize_closed_position(book_key, pos_key, mark, now_ms, "reconciled_flat", 0.0)
                         continue
-                    self.log(f"{bs['book']} {sym} {side} UNPROTECTED position detected -> arming SL={pos['sl']}")
-                    self._arm_or_amend_sl(book_key, sym, pos, float(pos["sl"]), mark, "recover_sl")
+                    self.log(f"{tranche} {sym} {side} UNPROTECTED position detected -> arming SL={pos['sl']}")
+                    self._arm_or_amend_sl(book_key, pos_key, pos, float(pos["sl"]), mark, "recover_sl")
 
         # 4. Cross-check aggregate virtual qty vs exchange qty
         virt_qty: dict[tuple[str, str], float] = {}
         for book_key in ("e0", "b4"):
-            for sym, pos in self._state[book_key]["positions"].items():
+            for pos_key, pos in self._state[book_key]["positions"].items():
+                sym = str(pos.get("symbol") or pos_key)
                 key = (sym, pos["side"])
                 virt_qty[key] = virt_qty.get(key, 0.0) + float(pos["qty"])
         for key in sorted(set(virt_qty) | set(ex_pos_qty)):
@@ -651,6 +692,123 @@ class TwoBookDaemon:
         e0_s["last_1h_close_ms"] = close_1h_ms
         self._save()
 
+    # -- B4 Mo constant-leverage floating-profit rolling --
+
+    def _maybe_b4_mo_roll(self, sym: str, marks: dict[str, float], now_ms: int) -> None:
+        if not self.b4_mo_roll:
+            return
+        b4_s = self._state["b4"]
+        core = b4_s["positions"].get(sym)
+        if not core or str(core.get("tranche") or "B4") != "B4":
+            return
+        roll_cnt = int(core.get("roll_count") or 0)
+        if roll_cnt >= self.b4_roll_max:
+            return
+        mark = float(marks.get(sym) or 0.0)
+        if mark <= 0.0:
+            return
+        side = core["side"]
+        ref_px = float(core.get("last_roll_px") or core["entry"])
+        fav_move = ((mark - ref_px) / ref_px) if side == "long" else ((ref_px - mark) / ref_px)
+        if fav_move < self.b4_roll_step_pct:
+            return
+
+        sym_tranches = [p for k, p in b4_s["positions"].items() if str(p.get("symbol") or k) == sym]
+        sym_unrl = sum(_gross_pnl(p["side"], float(p["entry"]), mark, float(p["qty"])) for p in sym_tranches)
+        if sym_unrl <= 0.0:
+            return
+
+        cur_eq = float(b4_s["wallet"]) + _book_unrealized(b4_s["positions"], marks)
+        if cur_eq <= 0.0:
+            return
+
+        core_init_qty = float(core.get("core_init_qty") or core["qty"])
+        core_init_lev = float(core.get("core_init_lev") or ((core_init_qty * float(core["entry"])) / max(1.0, cur_eq)))
+        cur_notional = sum(float(p["qty"]) * mark for p in sym_tranches)
+        avail_notional = core_init_lev * cur_eq - cur_notional
+        if avail_notional <= 0.0:
+            return
+
+        raw_qty = min(core_init_qty * self.b4_roll_add_frac, avail_notional / mark)
+        sl_est = EB.b4_initial_stop(sym, side, mark)
+
+        if self.b4_roll_house_money:
+            existing_worst = sum(
+                _gross_pnl(p["side"], float(p["entry"]), float(p["sl"]), float(p["qty"])) - float(p.get("entry_fee") or 0.0)
+                for p in sym_tranches
+            )
+            if existing_worst <= 0.0:
+                return
+            loss_per_unit = abs(mark - float(sl_est)) + mark * DEFAULT_TAKER_FEE_EST * 2.0
+            if loss_per_unit <= 0.0:
+                return
+            raw_qty = min(raw_qty, existing_worst / loss_per_unit)
+
+        step = R.QTY_STEP[sym]
+        qty = float(R.fmt_qty(math.floor(raw_qty / step) * step, sym))
+        if qty < R.MIN_QTY[sym] or (qty * mark) < R.MIN_NOTIONAL[sym]:
+            return
+
+        next_idx = roll_cnt + 1
+        pos_key = f"{sym}#R{next_idx}"
+        if pos_key in b4_s["positions"]:
+            return
+        lev = int(core.get("leverage") or R.FIXED_LEVERAGE)
+        cid = _cid("B4R", sym, side, next_idx, now_ms // 1000)
+        if self.dry_run:
+            self.log(
+                f"[DRY] B4_R{next_idx} ROLL {sym} {side} mark={mark} sl={sl_est} qty={qty} lev={lev}x cid={cid}"
+            )
+            return
+
+        self.adapter.ensure_symbol_setup(sym, lev)
+        res = self.adapter.place_market_entry(sym, side, qty, cid)
+        if not res.get("ok"):
+            self.log(f"B4_R{next_idx} ERROR place_market_entry {sym} {side}: {res}")
+            return
+
+        fill_px = mark
+        fill_qty = qty
+        entry_fee = qty * mark * DEFAULT_TAKER_FEE_EST
+        for _ in range(3):
+            info = self.adapter.get_order_by_cid(sym, cid)
+            if info.get("status") == "FILLED" and float(info.get("avg_price") or 0) > 0:
+                fill_px = float(info["avg_price"])
+                fill_qty = float(info.get("filled_qty") or qty)
+                entry_fee = float(info.get("fee") or (fill_qty * fill_px * DEFAULT_TAKER_FEE_EST))
+                break
+            time.sleep(0.5)
+
+        sl_exact = EB.b4_initial_stop(sym, side, fill_px)
+        b4_s["wallet"] = float(b4_s["wallet"]) - entry_fee
+        b4_s["fees_paid"] = float(b4_s["fees_paid"]) + entry_fee
+        roll_pos = {
+            "symbol": sym,
+            "tranche": f"B4_R{next_idx}",
+            "side": side,
+            "entry": fill_px,
+            "qty": fill_qty,
+            "leverage": lev,
+            "sl": float(sl_exact),
+            "initial_sl": float(sl_exact),
+            "opened_ms": now_ms,
+            "entry_fee": entry_fee,
+            "hh_since_entry": fill_px,
+            "ll_since_entry": fill_px,
+            "sl_cid": None,
+            "sl_order_id": None,
+            "trail_stage": "initial",
+        }
+        b4_s["positions"][pos_key] = roll_pos
+        core["roll_count"] = next_idx
+        core["last_roll_px"] = fill_px
+        self._save()
+        self.log(
+            f"B4_R{next_idx} ROLLED {sym} {side} px={fill_px} qty={fill_qty} sl={sl_exact} "
+            f"(fav={fav_move*100:.1f}% init_lev={core_init_lev:.2f}x)"
+        )
+        self._arm_or_amend_sl("b4", pos_key, roll_pos, float(sl_exact), marks.get(sym, fill_px), "initial")
+
     # -- B4 bar processing --
 
     def _step_b4_bars(
@@ -663,8 +821,9 @@ class TwoBookDaemon:
     ) -> None:
         b4_s = self._state["b4"]
 
-        # Always update open-position extremes from latest closed 1H bar
-        for sym, pos in b4_s["positions"].items():
+        # Always update open-position extremes from latest closed 1H bar (core + rolled tranches)
+        for pos_key, pos in b4_s["positions"].items():
+            sym = str(pos.get("symbol") or pos_key)
             c1 = k1_by_sym.get(sym) or []
             if c1:
                 pos["hh_since_entry"] = max(float(pos["hh_since_entry"]), float(c1[-1]["h"]))
@@ -688,9 +847,10 @@ class TwoBookDaemon:
                 )
                 return
 
-        # 1. Complete UTC 1D close -> D1CH trailing stop update
+        # 1. Complete UTC 1D close -> D1CH trailing stop update (core + rolled tranches)
         if latest_1d_close > int(b4_s["last_1d_close_ms"]):
-            for sym, pos in list(b4_s["positions"].items()):
+            for pos_key, pos in list(b4_s["positions"].items()):
+                sym = str(pos.get("symbol") or pos_key)
                 ctx = contexts[sym]
                 j = ctx.just_closed_1d(latest_1d_close)
                 if j is None:
@@ -707,9 +867,14 @@ class TwoBookDaemon:
                 )
                 if R.sl_is_tighter(pos["side"], cand, float(pos["sl"])):
                     mark = marks.get(sym, float(pos["entry"]))
-                    self._arm_or_amend_sl("b4", sym, pos, float(cand), mark, "D1CH")
+                    self._arm_or_amend_sl("b4", pos_key, pos, float(cand), mark, "D1CH")
             b4_s["last_1d_close_ms"] = latest_1d_close
             self._save()
+
+        # 1b. Check Mo constant-leverage floating-profit roll on open core B4 positions
+        if self.b4_mo_roll:
+            for sym in self.symbols:
+                self._maybe_b4_mo_roll(sym, marks, now_ms)
 
         # 2. Closed 4H bar -> DIR + PB entry check
         if latest_4h_close > int(b4_s["last_4h_close_ms"]):
@@ -722,7 +887,7 @@ class TwoBookDaemon:
             )
             if age_ms <= B4_ENTRY_MAX_DELAY_MS and slot_usdc > 0.0:
                 for sym in self.symbols:
-                    if sym in b4_s["positions"]:
+                    if any(str(p.get("symbol") or k) == sym for k, p in b4_s["positions"].items()):
                         continue
                     ctx = contexts[sym]
                     sig = ctx.signal_b4(latest_4h_close)
@@ -749,6 +914,7 @@ class TwoBookDaemon:
                             f"[DRY] B4 ENTRY {sym} {side} mark={mark} sl={sl_est} qty={qty} lev={lev}x cid={cid}"
                         )
                         continue
+                    eq_before = max(1.0, float(b4_s["wallet"]) + _book_unrealized(b4_s["positions"], marks))
                     self.adapter.ensure_symbol_setup(sym, lev)
                     res = self.adapter.place_market_entry(sym, side, qty, cid)
                     if not res.get("ok"):
@@ -771,6 +937,7 @@ class TwoBookDaemon:
                     b4_s["fees_paid"] = float(b4_s["fees_paid"]) + entry_fee
                     pos = {
                         "symbol": sym,
+                        "tranche": "B4",
                         "side": side,
                         "entry": fill_px,
                         "qty": fill_qty,
@@ -784,6 +951,10 @@ class TwoBookDaemon:
                         "sl_cid": None,
                         "sl_order_id": None,
                         "trail_stage": "initial",
+                        "core_init_qty": fill_qty,
+                        "core_init_lev": round((fill_qty * fill_px) / eq_before, 6),
+                        "last_roll_px": fill_px,
+                        "roll_count": 0,
                     }
                     b4_s["positions"][sym] = pos
                     self._save()
@@ -816,20 +987,34 @@ class TwoBookDaemon:
         # 1. Always reconcile fills & protective stops first
         self.reconcile(marks)
 
-        # 2. Check for new closed 1H bar (official market host)
+        # 2. Only poll klines when a new closed 1H bar can exist (avoids mid-hour rate-limit churn)
         now_ms = int(time.time() * 1000)
-        k1_probe = self.adapter.get_klines(self.symbols[0], "1h", limit=5)
-        if not k1_probe:
+        last_e0_1h = int(self._state["e0"]["last_1h_close_ms"])
+        last_b4_1h = int(self._state["b4"]["last_1h_close_ms"])
+        min_last_1h = min(last_e0_1h, last_b4_1h)
+        if min_last_1h > 0 and now_ms < (min_last_1h + EB.HOUR_MS + self._kline_stagger_ms):
+            self.last_error = ""
             self._write_heartbeat(marks)
             return
-        latest_1h_close = int(k1_probe[-1]["close_t"])
-        need_eval = (
-            latest_1h_close > int(self._state["e0"]["last_1h_close_ms"])
-            or latest_1h_close > int(self._state["b4"]["last_1h_close_ms"])
-        )
+
+        # Fetch full 1H history for the first symbol directly (reused below; saves 1 redundant kline call)
+        k1_first = self.adapter.get_klines(self.symbols[0], "1h", limit=100)
+        if not k1_first:
+            self._write_heartbeat(marks)
+            return
+        latest_1h_close = int(k1_first[-1]["close_t"])
+        need_eval = latest_1h_close > last_e0_1h or latest_1h_close > last_b4_1h
         if need_eval:
-            k1_by_sym = {sym: self.adapter.get_klines(sym, "1h", limit=100) for sym in self.symbols}
-            k4_by_sym = {sym: self.adapter.get_klines(sym, "4h", limit=300) for sym in self.symbols}
+            k1_by_sym: dict[str, list[dict[str, Any]]] = {self.symbols[0]: k1_first}
+            for sym in self.symbols[1:]:
+                if self._kline_pause_sec > 0:
+                    time.sleep(self._kline_pause_sec)
+                k1_by_sym[sym] = self.adapter.get_klines(sym, "1h", limit=100)
+            k4_by_sym: dict[str, list[dict[str, Any]]] = {}
+            for sym in self.symbols:
+                if self._kline_pause_sec > 0:
+                    time.sleep(self._kline_pause_sec)
+                k4_by_sym[sym] = self.adapter.get_klines(sym, "4h", limit=300)
             # Align marks with fresh prices
             for sym in self.symbols:
                 if sym not in marks and k1_by_sym[sym]:
@@ -839,9 +1024,9 @@ class TwoBookDaemon:
                     if k1_by_sym.get(sym):
                         self.adapter.on_closed_bar(sym, k1_by_sym[sym][-1])
                 self.reconcile(marks)
-            if latest_1h_close > int(self._state["e0"]["last_1h_close_ms"]):
+            if latest_1h_close > last_e0_1h:
                 self._step_e0_closed_bar(k1_by_sym, k4_by_sym, marks, latest_1h_close)
-            if latest_1h_close > int(self._state["b4"]["last_1h_close_ms"]):
+            if latest_1h_close > last_b4_1h:
                 self._step_b4_bars(k1_by_sym, k4_by_sym, marks, latest_1h_close, now_ms)
 
         self.last_error = ""
@@ -856,7 +1041,8 @@ class TwoBookDaemon:
         signal.signal(signal.SIGINT, _handle)
         self.log(
             f"START TwoBookDaemon exchange={self.adapter.exchange_name} symbols={self.symbols} "
-            f"preset={self.sizing_preset} init_per_book={self.init_equity_per_book} dry_run={self.dry_run}"
+            f"preset={self.sizing_preset} slot_cfg={self.sizing_cfg.fixed_slot_usdc if self.sizing_cfg.mode == 'fixed' else f'{self.sizing_cfg.slot_frac*100:.0f}%'} "
+            f"b4_mo_roll={self.b4_mo_roll} init_per_book={self.init_equity_per_book} dry_run={self.dry_run}"
         )
         while not self._stop:
             try:
@@ -899,7 +1085,7 @@ def _print_compare(runtime_dir: str = RUNTIME_DIR) -> int:
     if not files:
         print("No twobook heartbeat files found.")
         return 1
-    print(f"{'INSTANCE':<18} {'EXCHANGE':<12} {'PRESET':<12} {'E0_EQ':>10} {'B4_EQ':>10} {'TOT_EQ':>10} {'E0_SLOT':>8} {'B4_SLOT':>8} {'DD(E0/B4)':>12} {'TRADES':>7} {'ERR'}")
+    print(f"{'INSTANCE':<20} {'EXCHANGE':<12} {'PRESET':<14} {'ROLL':<5} {'E0_EQ':>10} {'B4_EQ':>10} {'TOT+VLT':>10} {'E0_SLOT':>8} {'B4_SLOT':>8} {'DD(E0/B4)':>12} {'TRADES':>7} {'ERR'}")
     for fn in files:
         p = os.path.join(runtime_dir, fn)
         try:
@@ -910,11 +1096,17 @@ def _print_compare(runtime_dir: str = RUNTIME_DIR) -> int:
         name = fn.replace("_heartbeat.json", "")
         e0 = hb.get("e0") or {}
         b4 = hb.get("b4") or {}
-        tot_eq = float(e0.get("equity") or 0) + float(b4.get("equity") or 0)
+        tot_eq = (
+            float(e0.get("equity") or 0)
+            + float(b4.get("equity") or 0)
+            + float(e0.get("vault") or 0)
+            + float(b4.get("vault") or 0)
+        )
         dd_txt = f"{float(e0.get('dd_pct') or 0)*100:.1f}%/{float(b4.get('dd_pct') or 0)*100:.1f}%"
         tr_txt = f"{int(e0.get('trades') or 0)}+{int(b4.get('trades') or 0)}"
+        roll_txt = "on" if hb.get("b4_mo_roll") else "off"
         print(
-            f"{name:<18} {str(hb.get('exchange') or ''):<12} {str(hb.get('sizing_preset') or ''):<12} "
+            f"{name:<20} {str(hb.get('exchange') or ''):<12} {str(hb.get('sizing_preset') or ''):<14} {roll_txt:<5} "
             f"{float(e0.get('equity') or 0):10.2f} {float(b4.get('equity') or 0):10.2f} {tot_eq:10.2f} "
             f"{float(e0.get('slot_usdc') or 0):8.0f} {float(b4.get('slot_usdc') or 0):8.0f} "
             f"{dd_txt:>12} {tr_txt:>7} {hb.get('last_error') or 'ok'}"
@@ -943,10 +1135,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--paper", action="store_true", help="Paper-only shadow mode (public market data, local ledger, zero exchange orders)")
     p.add_argument(
         "--sizing-preset",
-        choices=("fixed", "conservative", "balanced", "aggressive"),
+        choices=("fixed", "conservative", "balanced", "aggressive", "aggressive_v2"),
         default=None,
-        help="Override TWOBOOK_SIZING_PRESET (e.g. balanced for Scheme 5, aggressive for Scheme 7)",
+        help="Override TWOBOOK_SIZING_PRESET (fixed, conservative, balanced=Scheme5, aggressive=Scheme7Base, aggressive_v2=Scheme7Upgraded)",
     )
+    p.add_argument("--slot-usdc", type=float, default=None, help="Fixed slot margin USDC when sizing-preset=fixed (e.g. 1000 or 5000)")
+    p.add_argument("--init-equity", type=float, default=None, help="Override initial virtual equity per book (default 10000)")
+    p.add_argument("--b4-mo-roll", action="store_true", help="Enable B4 Mo constant-leverage floating-profit rolling (+10%% move, +25%% isolated add-on, max 2 rolls)")
+    p.add_argument("--b4-roll-hm", action="store_true", help="Require house-money guard (prior D1CH SL locked profit covers add-on SL) when --b4-mo-roll is enabled")
     p.add_argument("--once", action="store_true", help="Run a single reconciliation + bar evaluation tick and exit")
     p.add_argument("--dry-run", action="store_true", help="Read live market data and log actions without placing orders")
     p.add_argument("--status", action="store_true", help="Print current heartbeat/state summary and exit")
@@ -974,14 +1170,17 @@ def main(argv=None) -> int:
         adapter.exchange_name
     )
     preset = args.sizing_preset or env.get("TWOBOOK_SIZING_PRESET") or "aggressive"
-    init_eq = float(env.get("TWOBOOK_INIT_EQUITY_PER_BOOK") or DEFAULT_INIT_EQUITY_PER_BOOK)
+    init_eq = float(args.init_equity if args.init_equity is not None else (env.get("TWOBOOK_INIT_EQUITY_PER_BOOK") or DEFAULT_INIT_EQUITY_PER_BOOK))
     poll_sec = args.poll_sec or int(env.get("TWOBOOK_POLL_SEC") or DEFAULT_POLL_SEC)
     dry_run = bool(args.dry_run) or str(env.get("TWOBOOK_DRY_RUN") or "0").lower() in ("1", "true", "yes")
+    b4_mo_roll = bool(args.b4_mo_roll) or str(env.get("TWOBOOK_B4_MO_ROLL") or "0").lower() in ("1", "true", "yes")
+    b4_roll_hm = bool(args.b4_roll_hm) or str(env.get("TWOBOOK_B4_ROLL_HM") or "0").lower() in ("1", "true", "yes")
 
     daemon = TwoBookDaemon(
         adapter,
         symbols=symbols,
         sizing_preset=preset,
+        fixed_slot_usdc=args.slot_usdc,
         init_equity_per_book=init_eq,
         state_path=state_path,
         heartbeat_path=hb_path,
@@ -989,6 +1188,8 @@ def main(argv=None) -> int:
         log_path=paths["log"],
         dry_run=dry_run,
         poll_sec=poll_sec,
+        b4_mo_roll=b4_mo_roll,
+        b4_roll_house_money=b4_roll_hm,
     )
     if args.once:
         daemon.tick()

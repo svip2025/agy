@@ -40,7 +40,7 @@
     const { ctx, w, h } = prepCanvas(canvas);
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = "#5f708c";
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "14px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(message || "暂无图表数据", w / 2, h / 2);
@@ -58,7 +58,7 @@
       return;
     }
 
-    const pad = { top: 14, right: 64, bottom: 26, left: 14 };
+    const pad = { top: 14, right: 74, bottom: 28, left: 14 };
     const isPct = !!opts.isPct;
     const isUnderwater = !!opts.underwater;
 
@@ -99,7 +99,7 @@
       const yTicks = isUnderwater ? 3 : 4;
       ctx.strokeStyle = "rgba(148, 163, 184, 0.10)";
       ctx.lineWidth = 1;
-      ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.fillStyle = "#7687a3";
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
@@ -245,7 +245,7 @@
       return;
     }
 
-    const pad = { top: 18, right: 72, bottom: 26, left: 12 };
+    const pad = { top: 18, right: 82, bottom: 28, left: 12 };
     let minP = Infinity, maxP = -Infinity, maxV = 0;
     for (const b of bars) {
       if (b.l < minP) minP = b.l;
@@ -291,7 +291,7 @@
       // Grid
       ctx.strokeStyle = "rgba(148, 163, 184, 0.10)";
       ctx.lineWidth = 1;
-      ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.fillStyle = "#7687a3";
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
@@ -359,7 +359,7 @@
         let labelY = y - 6;
         let alignLeft = false;
         for (const prevY of placedLabelYs) {
-          if (Math.abs(labelY - prevY) < 13) {
+          if (Math.abs(labelY - prevY) < 15) {
             alignLeft = true;
             break;
           }
@@ -368,7 +368,7 @@
           placedLabelYs.push(labelY);
         }
         ctx.fillStyle = color;
-        ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.font = "11.5px ui-monospace, SFMono-Regular, Menlo, monospace";
         if (alignLeft) {
           ctx.textAlign = "left";
           ctx.fillText(`${label} ${price}`, pad.left + 6, Math.max(pad.top + 10, labelY));
