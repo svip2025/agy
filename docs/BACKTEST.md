@@ -89,3 +89,15 @@ BTCUSDC / ETHUSDC 的压缩盒宽仍用规则里的 **0.90% / 1.30%**，`--compr
 
 - 改规则请改 `bot/rules.py` / `bot/structure_guard.py`（及 `docs/rules/` 下规则文档），回测会跟着用。不要在 `backtest/sim.py` 里另写一套止损公式。
 - 本模块不修改 daemon 默认入口、规则数字、或 notify/webhook 行为。
+
+## E0 + B4 双账本回测（`python3 -m backtest.twobook`）
+
+`bot/e0_b4.py` 与 `backtest/twobook.py` 同步了隔壁 `grok` 目录研究的 **E0 + B4 独立双账本方案**（规则全文见 `docs/rules/E0_B4.md`）：
+
+- **账本 A（E0）**：仅 Entry A 压缩突破 + 箱体对侧结构止损（5% 硬帽）+ 无固定止盈 + 4H Chandelier（`3 × ATR14`）跟踪止损。
+- **账本 B（B4）**：`DIR`（1D EMA20 方向与 5 日斜率 + 4H EMA50）+ 4H `PB` 回调延续入场 + 固定 5% 初始止损 + `D1CH`（完整 UTC 日线收盘更新 `3 × ATR14(1D)`）+ 同向 6 根 4H 冷却。
+
+```bash
+python3 -m backtest.twobook --start 2026-01-01 --end 2026-12-05 --funding
+python3 -m backtest.twobook --start 2026-01-01 --end 2026-12-05 --funding --slippage 0.0002 --cache-only
+```

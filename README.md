@@ -41,13 +41,17 @@ python3 -m bot.observe
 for f in tests/test_*.py; do python3 -W always "$f" || exit 1; done
 ```
 
-## 本地回测（现行 `RULES_v2026-11-21.2`）
+## 本地回测（现行 `RULES_v2026-11-21.2` 与 `E0+B4` 双账本）
 
-详细参数与假设说明见 `docs/BACKTEST.md`。不需要密钥，不启动交易进程：
+详细参数与假设说明见 `docs/BACKTEST.md` 与 `docs/rules/E0_B4.md`。不需要密钥，不启动交易进程：
 
 ```bash
+# 现行 21.2 规则回测
 python3 -m backtest --start 2026-10-01 --end 2026-11-25
 python3 -m backtest --start 2026-10-01 --end 2026-11-25 -t NVDAUSDT
+
+# E0 + B4 独立双账本回测（同步自 grok twobook 方案）
+python3 -m backtest.twobook --start 2026-01-01 --end 2026-12-05 --funding --slippage 0.0002
 ```
 
 ## 变动通知
