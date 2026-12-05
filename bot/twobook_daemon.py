@@ -120,7 +120,7 @@ class TwoBookDaemon:
         adapter: Any,
         *,
         symbols: tuple[str, ...],
-        sizing_preset: str = "aggressive",
+        sizing_preset: str = "aggressive_v2",
         sizing_cfg: SZ.SizingConfig | None = None,
         fixed_slot_usdc: float | None = None,
         init_equity_per_book: float = DEFAULT_INIT_EQUITY_PER_BOOK,
@@ -1195,8 +1195,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--slot-usdc", type=float, default=None, help="Fixed slot margin USDC when sizing-preset=fixed (e.g. 1000 or 5000)")
     p.add_argument("--init-equity", type=float, default=None, help="Override initial virtual equity per book (default 10000)")
-    p.add_argument("--b4-mo-roll", action="store_true", help="Enable B4 Mo constant-leverage floating-profit rolling (+10%% move, +25%% isolated add-on, max 2 rolls)")
-    p.add_argument("--b4-roll-hm", action="store_true", help="Require house-money guard (prior D1CH SL locked profit covers add-on SL) when --b4-mo-roll is enabled")
+    p.add_argument(
+        "--b4-mo-roll",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable B4 Mo constant-leverage floating-profit rolling (+10%% move, +25%% isolated add-on, max 2 rolls); overrides TWOBOOK_B4_MO_ROLL",
+    )
+    p.add_argument(
+        "--b4-roll-hm",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable house-money guard (prior D1CH SL locked profit covers add-on SL) when --b4-mo-roll is enabled; overrides TWOBOOK_B4_ROLL_HM",
+    )
     p.add_argument("--once", action="store_true", help="Run a single reconciliation + bar evaluation tick and exit")
     p.add_argument("--dry-run", action="store_true", help="Read live market data and log actions without placing orders")
     p.add_argument("--status", action="store_true", help="Print current heartbeat/state summary and exit")
@@ -1223,12 +1233,14 @@ def main(argv=None) -> int:
     symbols = tuple(s.strip().upper() for s in raw_syms.split(",") if s.strip()) or _default_symbols_for_exchange(
         adapter.exchange_name
     )
-    preset = args.sizing_preset or env.get("TWOBOOK_SIZING_PRESET") or "aggressive"
+    preset = args.sizing_preset or env.get("TWOBOOK_SIZING_PRESET") or "aggressive_v2"
     init_eq = float(args.init_equity if args.init_equity is not None else (env.get("TWOBOOK_INIT_EQUITY_PER_BOOK") or DEFAULT_INIT_EQUITY_PER_BOOK))
     poll_sec = args.poll_sec or int(env.get("TWOBOOK_POLL_SEC") or DEFAULT_POLL_SEC)
     dry_run = bool(args.dry_run) or str(env.get("TWOBOOK_DRY_RUN") or "0").lower() in ("1", "true", "yes")
-    b4_mo_roll = bool(args.b4_mo_roll) or str(env.get("TWOBOOK_B4_MO_ROLL") or "0").lower() in ("1", "true", "yes")
-    b4_roll_hm = bool(args.b4_roll_hm) or str(env.get("TWOBOOK_B4_ROLL_HM") or "0").lower() in ("1", "true", "yes")
+    env_mo_roll = str(env.get("TWOBOOK_B4_MO_ROLL") or "0").lower() in ("1", "true", "yes")
+    env_roll_hm = str(env.get("TWOBOOK_B4_ROLL_HM") or "0").lower() in ("1", "true", "yes")
+    b4_mo_roll = env_mo_roll if args.b4_mo_roll is None else bool(args.b4_mo_roll)
+    b4_roll_hm = env_roll_hm if args.b4_roll_hm is None else bool(args.b4_roll_hm)
 
     daemon = TwoBookDaemon(
         adapter,

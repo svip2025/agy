@@ -9,7 +9,7 @@
   <title>AGY Quant Monitor — 只读监控与多方案面板</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/styles.css?v=7" />
+  <link rel="stylesheet" href="/styles.css?v=8" />
 </head>
 <body>
   <div class="app-shell">
@@ -167,7 +167,7 @@
               <div class="panel-header">
                 <div>
                   <h2>安全配置概览与工作区资产</h2>
-                  <span class="panel-sub">脱敏只读：绝不读取或展示 API Key / Secret / Webhook URL</span>
+                  <span class="panel-sub">脱敏只读（全局默认 .env，各实例可由启动参数覆盖）；绝不展示密钥</span>
                 </div>
               </div>
               <div class="panel-body" id="ov-config-body"></div>
@@ -581,7 +581,7 @@
     </div>
   </div>
 
-  <script src="/charts.js?v=7"></script>
-  <script src="/app.js?v=7"></script>
+  <script src="/charts.js?v=8"></script>
+  <script src="/app.js?v=8"></script>
 </body>
 </html>

@@ -548,6 +548,18 @@ class TestTwoBookDaemonLifecycle(unittest.TestCase):
             self.assertEqual(d._state["b4"]["cooldowns"], {})
             self.assertEqual(d._state["b4"]["trade_count"], 1)
 
+    def test_cli_b4_mo_roll_supports_explicit_disable(self):
+        p = TD.build_parser()
+        a_none = p.parse_args([])
+        self.assertIsNone(a_none.b4_mo_roll)
+        self.assertIsNone(a_none.b4_roll_hm)
+        a_on = p.parse_args(["--b4-mo-roll", "--b4-roll-hm"])
+        self.assertIs(a_on.b4_mo_roll, True)
+        self.assertIs(a_on.b4_roll_hm, True)
+        a_off = p.parse_args(["--no-b4-mo-roll", "--no-b4-roll-hm"])
+        self.assertIs(a_off.b4_mo_roll, False)
+        self.assertIs(a_off.b4_roll_hm, False)
+
 
 if __name__ == "__main__":
     unittest.main()
