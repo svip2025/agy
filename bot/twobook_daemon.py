@@ -99,18 +99,25 @@ def _fresh_state(
     symbols: list[str],
     init_equity_per_book: float,
     sizing_preset: str,
-    sizing_cfg: SZ.SizingConfig,
+    e0_sizing_cfg: SZ.SizingConfig,
+    b4_sizing_cfg: SZ.SizingConfig | None = None,
 ) -> dict[str, Any]:
+    e0_cfg = e0_sizing_cfg
+    b4_cfg = b4_sizing_cfg or e0_sizing_cfg
     return {
         "version": EB.VERSION,
         "exchange": exchange_name,
         "symbols": list(symbols),
         "sizing_preset": sizing_preset,
-        "sizing_config": sizing_cfg.to_dict(),
+        "sizing_config": e0_cfg.to_dict(),
+        "book_sizing_configs": {
+            "e0": e0_cfg.to_dict(),
+            "b4": b4_cfg.to_dict(),
+        },
         "created_at": _now_iso(),
         "updated_at": _now_iso(),
-        "e0": _fresh_book_state("E0", init_equity_per_book, sizing_cfg),
-        "b4": _fresh_book_state("B4", init_equity_per_book, sizing_cfg),
+        "e0": _fresh_book_state("E0", init_equity_per_book, e0_cfg),
+        "b4": _fresh_book_state("B4", init_equity_per_book, b4_cfg),
     }
 
 
@@ -122,6 +129,7 @@ class TwoBookDaemon:
         symbols: tuple[str, ...],
         sizing_preset: str = "aggressive_v2",
         sizing_cfg: SZ.SizingConfig | None = None,
+        b4_sizing_cfg: SZ.SizingConfig | None = None,
         fixed_slot_usdc: float | None = None,
         init_equity_per_book: float = DEFAULT_INIT_EQUITY_PER_BOOK,
         state_path: str | None = None,
@@ -141,7 +149,14 @@ class TwoBookDaemon:
         self.adapter = adapter
         self.symbols = tuple(symbols)
         self.sizing_preset = sizing_preset
-        self.sizing_cfg = sizing_cfg or SZ.preset_config(sizing_preset, fixed_slot_usdc=fixed_slot_usdc)
+        if sizing_cfg is not None:
+            self.e0_sizing_cfg = sizing_cfg
+            self.b4_sizing_cfg = b4_sizing_cfg or sizing_cfg
+        else:
+            book_cfgs = SZ.preset_book_configs(sizing_preset, fixed_slot_usdc=fixed_slot_usdc)
+            self.e0_sizing_cfg = book_cfgs["e0"]
+            self.b4_sizing_cfg = b4_sizing_cfg or book_cfgs["b4"]
+        self.sizing_cfg = self.e0_sizing_cfg
         self.init_equity_per_book = float(init_equity_per_book)
         self.state_path = state_path or os.path.join(RUNTIME_DIR, "twobook_state.json")
         self.heartbeat_path = heartbeat_path or os.path.join(RUNTIME_DIR, "twobook_heartbeat.json")
@@ -241,13 +256,28 @@ class TwoBookDaemon:
             # Ensure both book sections exist if upgrading
             for key, label in (("e0", "E0"), ("b4", "B4")):
                 if key not in st:
-                    st[key] = _fresh_book_state(label, self.init_equity_per_book, self.sizing_cfg)
+                    st[key] = _fresh_book_state(label, self.init_equity_per_book, self._cfg_for(key))
                     changed = True
-            cfg_dict = self.sizing_cfg.to_dict()
-            if st.get("sizing_preset") != self.sizing_preset or st.get("sizing_config") != cfg_dict or st.get("b4_mo_roll") != self.b4_mo_roll:
+            cfg_dict = self.e0_sizing_cfg.to_dict()
+            book_cfgs_dict = {"e0": self.e0_sizing_cfg.to_dict(), "b4": self.b4_sizing_cfg.to_dict()}
+            if (
+                st.get("sizing_preset") != self.sizing_preset
+                or st.get("sizing_config") != cfg_dict
+                or st.get("book_sizing_configs") != book_cfgs_dict
+                or st.get("b4_mo_roll") != self.b4_mo_roll
+            ):
                 st["sizing_preset"] = self.sizing_preset
                 st["sizing_config"] = cfg_dict
+                st["book_sizing_configs"] = book_cfgs_dict
                 st["b4_mo_roll"] = self.b4_mo_roll
+                # Refresh displayed slot/brake immediately from new per-book config without triggering skim
+                for key in ("e0", "b4"):
+                    bs = st[key]
+                    sz_st = SZ.SizingState.from_dict(bs.get("sizing") or {}, default_equity=float(bs["starting_equity"]))
+                    sizer = SZ.BookSizer(self._cfg_for(key), float(bs["starting_equity"]), state=sz_st)
+                    w = float(bs["wallet"])
+                    sizer.update(w, w, has_open_positions=True)
+                    bs["sizing"] = sizer.state.to_dict()
                 changed = True
             if changed:
                 st["updated_at"] = _now_iso()
@@ -258,7 +288,8 @@ class TwoBookDaemon:
             list(self.symbols),
             self.init_equity_per_book,
             self.sizing_preset,
-            self.sizing_cfg,
+            self.e0_sizing_cfg,
+            self.b4_sizing_cfg,
         )
         st["b4_mo_roll"] = self.b4_mo_roll
         statefile.save_state(self.state_path, st, log=self.log)
@@ -321,10 +352,13 @@ class TwoBookDaemon:
 
     # -- sizer helper --
 
+    def _cfg_for(self, book_key: str) -> SZ.SizingConfig:
+        return self.b4_sizing_cfg if book_key == "b4" else self.e0_sizing_cfg
+
     def _sizer_for(self, book_key: str) -> SZ.BookSizer:
         bs = self._state[book_key]
         st = SZ.SizingState.from_dict(bs.get("sizing") or {}, default_equity=float(bs["starting_equity"]))
-        return SZ.BookSizer(self.sizing_cfg, float(bs["starting_equity"]), state=st)
+        return SZ.BookSizer(self._cfg_for(book_key), float(bs["starting_equity"]), state=st)
 
     def _update_book_slot(self, book_key: str, marks: dict[str, float]) -> tuple[SZ.SlotDecision, SZ.BookSizer]:
         bs = self._state[book_key]
@@ -1092,9 +1126,17 @@ class TwoBookDaemon:
 
         signal.signal(signal.SIGTERM, _handle)
         signal.signal(signal.SIGINT, _handle)
+        def _fmt_sc(sc: SZ.SizingConfig) -> str:
+            return str(sc.fixed_slot_usdc) if sc.mode == "fixed" else f"{sc.slot_frac*100:.0f}%"
+
+        slot_desc = (
+            _fmt_sc(self.e0_sizing_cfg)
+            if self.e0_sizing_cfg == self.b4_sizing_cfg
+            else f"E0:{_fmt_sc(self.e0_sizing_cfg)}/B4:{_fmt_sc(self.b4_sizing_cfg)}"
+        )
         self.log(
             f"START TwoBookDaemon exchange={self.adapter.exchange_name} symbols={self.symbols} "
-            f"preset={self.sizing_preset} slot_cfg={self.sizing_cfg.fixed_slot_usdc if self.sizing_cfg.mode == 'fixed' else f'{self.sizing_cfg.slot_frac*100:.0f}%'} "
+            f"preset={self.sizing_preset} slot_cfg={slot_desc} "
             f"b4_mo_roll={self.b4_mo_roll} init_per_book={self.init_equity_per_book} dry_run={self.dry_run}"
         )
         while not self._stop:

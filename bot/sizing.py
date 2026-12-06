@@ -9,7 +9,9 @@ Presets (assuming 10x base leverage & 5% stop => risk per trade = 0.5 * slot_usd
   - conservative : compound 10% book slot (2.5% total risk/trade) + DD brake + profit skim.
   - balanced     : compound 16% book slot (4.0% total risk/trade) + DD brake.
   - aggressive   : compound 20% book slot (5.0% total risk/trade) + 15%/25% DD brake (Scheme 7 Base).
-  - aggressive_v2: compound 20% book slot + 10%/20% DD brake + 50%->30% profit skim (Scheme 7 Upgraded).
+  - aggressive_v2: Scheme 7 Upgraded (A4 per-book tuning):
+                 E0 = compound 20% book slot + 10%/20% DD brake (0.50x/0.25x) + 50%->30% profit skim;
+                 B4 = compound 10% book slot + 15%/25% DD brake (0.75x/0.50x) + 50%->30% profit skim.
 """
 from __future__ import annotations
 
@@ -129,6 +131,35 @@ def preset_config(name: str, **overrides: Any) -> SizingConfig:
         if v is not None:
             params[k] = v
     return SizingConfig(**params)
+
+
+def preset_book_configs(name: str = "aggressive_v2", **overrides: Any) -> dict[str, SizingConfig]:
+    """Return per-book (E0, B4) SizingConfigs for a preset.
+
+    For `aggressive_v2` (Scheme 7 Upgraded + A4), B4 uses a tailored lower base slot
+    (10% vs E0's 20%) and gentler drawdown brake floor (15%/25% -> 0.75x/0.50x)
+    matching B4's slower 1D-Chandelier trend profile while preserving 50%->30% skimming.
+    All other presets share identical E0 and B4 configs.
+    """
+    key = (name or "fixed").strip().lower()
+    e0_cfg = preset_config(key, **overrides)
+    if key != "aggressive_v2":
+        return {"e0": e0_cfg, "b4": preset_config(key, **overrides)}
+    b4_params: dict[str, Any] = {
+        "mode": "compound",
+        "slot_frac": 0.10,
+        "use_brake": True,
+        "brake_t1_dd": 0.15,
+        "brake_t1_mult": 0.75,
+        "brake_t2_dd": 0.25,
+        "brake_t2_mult": 0.50,
+        "skim_step": 0.50,
+        "skim_frac": 0.30,
+    }
+    for k, v in overrides.items():
+        if v is not None:
+            b4_params[k] = v
+    return {"e0": e0_cfg, "b4": SizingConfig(**b4_params)}
 
 
 @dataclass

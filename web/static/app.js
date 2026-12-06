@@ -556,8 +556,8 @@
           </div>
         </div>
         <div class="grid grid-2">
-          ${renderBookBrakeBox("Book A · E0（压缩突破 + 4H 吊灯）", e0, "cyan", tbLive.sizing_config)}
-          ${renderBookBrakeBox("Book B · B4（DIR + 4H PB + D1CH）", b4, "violet", tbLive.sizing_config)}
+          ${renderBookBrakeBox("Book A · E0（压缩突破 + 4H 吊灯）", e0, "cyan", tbLive.book_sizing_configs?.e0 || tbLive.sizing_config)}
+          ${renderBookBrakeBox("Book B · B4（DIR + 4H PB + D1CH）", b4, "violet", tbLive.book_sizing_configs?.b4 || tbLive.sizing_config)}
         </div>
       `;
       const gotoCmp = $("btn-ov-goto-cmp");
@@ -712,7 +712,7 @@
     const scaleMax = Math.max(t2 * 1.2, 24);
     const fillW = Math.min(100, (ddPct / scaleMax) * 100);
     const fillCls = ddPct >= t2 ? "danger" : ddPct >= t1 ? "warn" : "";
-    const brakeCls = b.brake_mult < 0.5 ? "pill-red" : b.brake_mult < 1 ? "pill-amber" : "pill-green";
+    const brakeCls = ddPct >= t2 && b.brake_mult < 1 ? "pill-red" : b.brake_mult < 1 ? "pill-amber" : "pill-green";
     return `
       <div class="kpi-card">
         <div class="proc-top" style="margin-bottom:8px;">
@@ -1069,8 +1069,8 @@
       $("live-trades-table").innerHTML = `<div class="dim">暂无成交记录</div>`;
     } else {
       $("live-books-cards").innerHTML =
-        renderBookBrakeBox("Book A · E0", tb.e0, "cyan", tb.sizing_config) +
-        renderBookBrakeBox("Book B · B4", tb.b4, "violet", tb.sizing_config);
+        renderBookBrakeBox("Book A · E0", tb.e0, "cyan", tb.book_sizing_configs?.e0 || tb.sizing_config) +
+        renderBookBrakeBox("Book B · B4", tb.b4, "violet", tb.book_sizing_configs?.b4 || tb.sizing_config);
 
       const marks = tb.marks || {};
       $("live-marks-bar").innerHTML = Object.entries(marks)

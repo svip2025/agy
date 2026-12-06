@@ -112,12 +112,15 @@ class TwoBookConfig:
     chand_m: float = EB.E0_CHAND_M
     d1_chand_m: float = EB.B4_D1CH_M
     sizing: SZ.SizingConfig | None = None
+    b4_sizing: SZ.SizingConfig | None = None
 
 
 def _cfg_dict(cfg: TwoBookConfig) -> dict[str, Any]:
     d = asdict(cfg)
     if cfg.sizing is not None:
         d["sizing"] = cfg.sizing.to_dict()
+    if cfg.b4_sizing is not None:
+        d["b4_sizing"] = cfg.b4_sizing.to_dict()
     return d
 
 
@@ -215,7 +218,7 @@ class TwoBookResult:
 class _BaseBook:
     book_name: str = "BASE"
 
-    def __init__(self, cfg: TwoBookConfig):
+    def __init__(self, cfg: TwoBookConfig, *, sizing_override: SZ.SizingConfig | None = None):
         if not 0.0 <= cfg.slippage < 0.1:
             raise ValueError("slippage must be in [0, 0.1)")
         if cfg.path not in ("favorable-first", "adverse-first"):
@@ -230,9 +233,10 @@ class _BaseBook:
         self.funding_paid = 0.0
         self._funding_by_bar: dict[str, dict[int, list[dict]]] = {}
         self._funding_used: set[tuple[str, int]] = set()
+        eff_sizing = sizing_override if sizing_override is not None else cfg.sizing
         self.sizer: SZ.BookSizer | None = (
-            SZ.BookSizer(cfg.sizing, cfg.starting_equity_per_book)
-            if (cfg.sizing is not None and cfg.sizing.mode != "fixed")
+            SZ.BookSizer(eff_sizing, cfg.starting_equity_per_book)
+            if (eff_sizing is not None and eff_sizing.mode != "fixed")
             else None
         )
         self.active_slot_usdc = float(cfg.slot_usdc)
@@ -598,7 +602,7 @@ class B4Book(_BaseBook):
     book_name = "B4"
 
     def __init__(self, cfg: TwoBookConfig, contexts: dict[str, EB.B4MarketContext]):
-        super().__init__(cfg)
+        super().__init__(cfg, sizing_override=cfg.b4_sizing)
         self.contexts = contexts
         self.eligible: dict[tuple[str, str], int] = {}
 
@@ -1334,9 +1338,10 @@ def main(argv=None) -> int:
         symbols, start_ms, end_ms, cache_dir, args.cache_only, args.funding, args.quiet, warmup_4h=args.warmup_4h
     )
     sizing_cfg: SZ.SizingConfig | None = None
+    b4_sizing_cfg: SZ.SizingConfig | None = None
     if args.sizing_preset != "fixed" or args.slot_frac is not None:
         preset_name = args.sizing_preset if args.sizing_preset != "fixed" else "aggressive"
-        sizing_cfg = SZ.preset_config(
+        book_cfgs = SZ.preset_book_configs(
             preset_name,
             slot_frac=args.slot_frac,
             min_slot_usdc=args.min_slot,
@@ -1345,6 +1350,9 @@ def main(argv=None) -> int:
             skim_step=args.skim_step,
             skim_frac=args.skim_frac,
         )
+        sizing_cfg = book_cfgs["e0"]
+        if book_cfgs["b4"] != book_cfgs["e0"]:
+            b4_sizing_cfg = book_cfgs["b4"]
     cfg = TwoBookConfig(
         symbols=symbols,
         starting_equity_per_book=float(args.starting_equity),
@@ -1356,6 +1364,7 @@ def main(argv=None) -> int:
         trade_from_ms=start_ms,
         end_open_ms=end_ms,
         sizing=sizing_cfg,
+        b4_sizing=b4_sizing_cfg,
     )
     result = run_e0_b4_backtest(k1, k4, funding=fr, config=cfg, symbol_specs=specs)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")

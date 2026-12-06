@@ -133,6 +133,39 @@ class TestSizingPresetsAndMath(unittest.TestCase):
         self.assertAlmostEqual(restored.last_brake_mult, 0.50)
         self.assertEqual(restored.brake_t1_steps, 1)
 
+    def test_aggressive_v2_book_configs_apply_a4_b4_tuning(self):
+        cfgs = SZ.preset_book_configs("aggressive_v2")
+        e0, b4 = cfgs["e0"], cfgs["b4"]
+        # E0 keeps 20% + 10/20 (0.50/0.25) + 50%->30% skim
+        self.assertAlmostEqual(e0.slot_frac, 0.20)
+        self.assertAlmostEqual(e0.brake_t1_dd, 0.10)
+        self.assertAlmostEqual(e0.brake_t1_mult, 0.50)
+        self.assertAlmostEqual(e0.brake_t2_dd, 0.20)
+        self.assertAlmostEqual(e0.brake_t2_mult, 0.25)
+        self.assertAlmostEqual(e0.skim_step, 0.50)
+        self.assertAlmostEqual(e0.skim_frac, 0.30)
+        # B4 applies A4: 10% + 15/25 (0.75/0.50) + 50%->30% skim
+        self.assertAlmostEqual(b4.slot_frac, 0.10)
+        self.assertAlmostEqual(b4.brake_t1_dd, 0.15)
+        self.assertAlmostEqual(b4.brake_t1_mult, 0.75)
+        self.assertAlmostEqual(b4.brake_t2_dd, 0.25)
+        self.assertAlmostEqual(b4.brake_t2_mult, 0.50)
+        self.assertAlmostEqual(b4.skim_step, 0.50)
+        self.assertAlmostEqual(b4.skim_frac, 0.30)
+        # B4 brake transitions smoothly at 15% and 25%
+        s_b4 = SZ.BookSizer(b4, initial_equity=10_000.0)
+        self.assertAlmostEqual(s_b4.update(10_000.0, 10_000.0).slot_usdc, 1_000.0)
+        d1 = s_b4.update(8_400.0, 8_400.0)
+        self.assertAlmostEqual(d1.brake_mult, 0.75)
+        self.assertAlmostEqual(d1.slot_usdc, 630.0)
+        d2 = s_b4.update(7_400.0, 7_400.0)
+        self.assertAlmostEqual(d2.brake_mult, 0.50)
+        self.assertAlmostEqual(d2.slot_usdc, 370.0)
+        # Other presets remain symmetric between E0 and B4
+        for p in ("fixed", "conservative", "balanced", "aggressive"):
+            pc = SZ.preset_book_configs(p)
+            self.assertEqual(pc["e0"], pc["b4"])
+
 
 class TestTwoBookSizingIntegration(unittest.TestCase):
     def test_twobook_runs_aggressive_preset_and_serializes_strict_json(self):

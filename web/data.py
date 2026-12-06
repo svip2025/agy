@@ -729,6 +729,7 @@ def _load_twobook_instance(runtime_dir: str, prefix: str, now_ts: float) -> dict
                 "sizing_preset": tb_state.get("sizing_preset"),
                 "b4_mo_roll": bool(tb_state.get("b4_mo_roll") or hb_payload.get("b4_mo_roll", False)),
                 "sizing_config": tb_state.get("sizing_config") or {},
+                "book_sizing_configs": tb_state.get("book_sizing_configs") or {},
                 "created_at": tb_state.get("created_at"),
                 "updated_at": tb_state.get("updated_at"),
                 "marks": marks,

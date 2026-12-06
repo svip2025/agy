@@ -560,6 +560,25 @@ class TestTwoBookDaemonLifecycle(unittest.TestCase):
         self.assertIs(a_off.b4_mo_roll, False)
         self.assertIs(a_off.b4_roll_hm, False)
 
+    def test_aggressive_v2_daemon_uses_per_book_a4_b4_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            ad = FakeAdapter({}, {}, {"BTCUSDT": 50_000.0})
+            d = TD.TwoBookDaemon(
+                ad,
+                symbols=("BTCUSDT",),
+                sizing_preset="aggressive_v2",
+                init_equity_per_book=10_000.0,
+                state_path=os.path.join(td, "st.json"),
+                heartbeat_path=os.path.join(td, "hb.json"),
+                trades_path=os.path.join(td, "tr.jsonl"),
+                log_path=os.path.join(td, "log.txt"),
+            )
+            self.assertAlmostEqual(d._state["e0"]["sizing"]["last_slot_usdc"], 2_000.0)
+            self.assertAlmostEqual(d._state["b4"]["sizing"]["last_slot_usdc"], 1_000.0)
+            self.assertAlmostEqual(d._state["book_sizing_configs"]["e0"]["slot_frac"], 0.20)
+            self.assertAlmostEqual(d._state["book_sizing_configs"]["b4"]["slot_frac"], 0.10)
+            self.assertAlmostEqual(d._state["book_sizing_configs"]["b4"]["brake_t2_mult"], 0.50)
+
 
 if __name__ == "__main__":
     unittest.main()
