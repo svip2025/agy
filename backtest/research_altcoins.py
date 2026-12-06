@@ -21,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from backtest import cli, data, sim, twobook as T
+from backtest import data, specs as sim, twobook as T
 from bot import e0_b4 as EB, rules as R
 
 CACHE = ROOT / 'backtest_data'
@@ -691,7 +691,7 @@ def save(name,obj):
 
 def prepare():
     syms=ALTS+CORE
-    SPECS.update(cli.load_specs(syms,1.30,str(CACHE),cache_only=True,quiet=True))
+    SPECS.update(sim.load_specs(syms,1.30,str(CACHE),cache_only=True,quiet=True))
     files=[]
     for sym in syms:
         k1,k4,fr=T.load_twobook_market((sym,),START,END,str(CACHE),cache_only=True,want_funding=True,quiet=True)
@@ -725,8 +725,8 @@ def main():
     meta['path_names']={'fav':'favorable-first','adv':'adverse-first'}
     meta['source_sha256']={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest()
                            for p in [Path(__file__).resolve(),*(ROOT/f for f in (
-                           'bot/e0_b4.py','bot/rules.py','backtest/twobook.py','backtest/sim.py',
-                           'backtest/data.py','backtest/cli.py','docs/rules/E0_B4.md'))]}
+                           'bot/e0_b4.py','bot/rules.py','backtest/twobook.py','backtest/specs.py',
+                           'backtest/data.py','docs/rules/E0_B4.md'))]}
     save('manifest.json',meta)
     write_report(grid,selected,meta)
     print('verified and wrote',REPORT,flush=True)

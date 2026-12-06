@@ -507,33 +507,6 @@ def get_system_status(
     tb_prefixes = discover_twobook_instances(runtime_dir)
     tb_hbs = [_parse_twobook_heartbeat(runtime_dir, now_ts, stale_sec, prefix=p) for p in tb_prefixes]
     twobook_hb = next((h for h in tb_hbs if h["id"] == "twobook"), tb_hbs[0])
-    daemon_hb = _parse_text_heartbeat(
-        [
-            os.path.join(runtime_dir, "heartbeat"),
-            os.path.join(runtime_dir, "heartbeat.local"),
-        ],
-        now_ts,
-        stale_sec,
-    )
-    if daemon_hb["pid"] is None:
-        pid_file = os.path.join(runtime_dir, "daemon.pid")
-        if os.path.isfile(pid_file):
-            try:
-                pid_val = int(open(pid_file, encoding="utf-8").read().strip())
-                daemon_hb["pid"] = pid_val
-                daemon_hb["pid_alive"] = _pid_alive(pid_val)
-            except (OSError, ValueError):
-                pass
-
-    observe_hb = _parse_text_heartbeat(
-        [
-            os.path.join(runtime_dir, "observe-heartbeat"),
-            os.path.join(runtime_dir, "observe-heartbeat.local"),
-        ],
-        now_ts,
-        stale_sec,
-    )
-
     backoffs = _read_backoffs(runtime_dir, now_ts)
     notify = _read_notify_status(runtime_dir, config_dir)
     logs = list_log_files(runtime_dir)
@@ -550,9 +523,8 @@ def get_system_status(
     kline_files = sorted(f for f in os.listdir(klines_dir) if f.endswith(".json")) if os.path.isdir(klines_dir) else []
 
     active_backoff = any(b["active"] for b in backoffs)
-    all_procs = [*tb_hbs, daemon_hb, observe_hb]
-    any_online = any(p["status"] == "online" for p in all_procs)
-    any_stale = any(p["status"] == "stale" for p in all_procs)
+    any_online = any(p["status"] == "online" for p in tb_hbs)
+    any_stale = any(p["status"] == "stale" for p in tb_hbs)
 
     show_backtests = (not hide_backtests) if hide_backtests is not None else (run_count > 0)
 
@@ -566,8 +538,6 @@ def get_system_status(
         "processes": {
             "twobook": {k: v for k, v in twobook_hb.items() if k != "payload"},
             "twobook_instances": [{k: v for k, v in h.items() if k != "payload"} for h in tb_hbs],
-            "daemon": daemon_hb,
-            "observe": observe_hb,
         },
         "backoffs": backoffs,
         "notify": notify,
@@ -761,44 +731,10 @@ def get_live_data(runtime_dir: str = RUNTIME_DIR) -> dict[str, Any]:
     instances = [_load_twobook_instance(runtime_dir, p, now_ts) for p in prefixes]
     twobook_out = next((x for x in instances if x["id"] == "twobook"), instances[0])
 
-    legacy_state, legacy_meta = _read_state_with_bak(os.path.join(runtime_dir, "state.json"))
-    legacy_out: dict[str, Any] = {
-        "available": legacy_state is not None,
-        "meta": legacy_meta,
-        "state": None,
-    }
-    if isinstance(legacy_state, dict):
-        legacy_out["state"] = {
-            "rules": legacy_state.get("rules"),
-            "updated": legacy_state.get("updated"),
-            "daemon": legacy_state.get("daemon"),
-            "daemon_note": legacy_state.get("daemon_note"),
-            "flat_reason": legacy_state.get("flat_reason"),
-            "equity": legacy_state.get("equity"),
-            "cash_usdc": legacy_state.get("cash_usdc"),
-            "start": legacy_state.get("start"),
-            "realized_approx": legacy_state.get("realized_approx"),
-            "unrealized": legacy_state.get("unrealized"),
-            "base_principal": legacy_state.get("base_principal"),
-            "slot_usdc": legacy_state.get("slot_usdc"),
-            "slots_used": legacy_state.get("slots_used"),
-            "mark": legacy_state.get("mark") or {},
-            "positions": legacy_state.get("positions") or [],
-            "algo_open": legacy_state.get("algo_open") or [],
-            "open_orders": legacy_state.get("open_orders") or [],
-            "plans": legacy_state.get("plans") or {},
-            "protections": legacy_state.get("protections") or {},
-            "invalidated_structures": legacy_state.get("invalidated_structures") or [],
-            "planner_reasons": legacy_state.get("planner_reasons") or [],
-            "notify": legacy_state.get("notify"),
-            "notify_reason": legacy_state.get("notify_reason"),
-        }
-
     return {
         "server_time": _now_iso(),
         "twobook": twobook_out,
         "twobook_instances": instances,
-        "legacy": legacy_out,
     }
 
 

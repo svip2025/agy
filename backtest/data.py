@@ -1,4 +1,4 @@
-"""Historical market data for the 21.2 backtest.
+"""Historical market data for E0 + B4 backtests.
 
 Public official USDT-M/USDC-M futures klines and funding from
 https://fapi.binance.com only. Never demo-fapi (its klines can have bad lows).
@@ -17,7 +17,7 @@ from typing import Any
 FAPI_BASE = "https://fapi.binance.com"
 KLINE_LIMIT = 1500
 FUNDING_LIMIT = 1000
-UA = "paper-watch-backtest/RULES_v2026-11-21.2"
+UA = "agy-twobook-backtest/E0_B4"
 
 INTERVAL_MS = {"1h": 3_600_000, "4h": 14_400_000, "5m": 300_000, "1d": 86_400_000}
 

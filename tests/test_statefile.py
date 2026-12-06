@@ -10,8 +10,6 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from bot import daemon as d
-from bot import planner
 from bot import statefile
 
 
@@ -145,50 +143,6 @@ class AtomicStateTests(unittest.TestCase):
             json.dump([1, 2, 3], f)
         with self.assertRaises(statefile.StateCorruptError):
             statefile.load_state(self.path)
-
-    def test_daemon_save_load_use_statefile(self):
-        logs = []
-        with mock.patch.object(d, "STATE", self.path), mock.patch.object(d, "log", logs.append):
-            d.save(_good("d"))
-            self.assertTrue(os.path.isfile(self.bak))
-            self.assertEqual(d.load()["protections"], {"d": True})
-            with open(self.path, "w", encoding="utf-8") as f:
-                f.write("{")
-            recovered = d.load()
-            self.assertEqual(recovered["protections"], {"d": True})
-            self.assertTrue(any("recovered state from" in m for m in logs))
-
-    def test_planner_write_state_merge_preserves_and_recovers(self):
-        result = {
-            "plans": {"BTCUSDC": {"long": {"status": "pending"}}},
-            "flat_reason": "",
-            "equity": 5000,
-            "asof": "2026-11-26T04:00:00+08:00",
-            "mark": {},
-            "spot": {},
-            "slots_used": 1,
-            "reason_detail": ["ok"],
-        }
-        statefile.save_state(
-            self.path,
-            {
-                "protections": {"keep": 1},
-                "invalidated_structures": ["x"],
-                "plans": {},
-            },
-        )
-        with mock.patch.object(planner, "STATE", self.path):
-            out = planner.write_state_merge(result)
-            self.assertEqual(out["protections"], {"keep": 1})
-            self.assertEqual(out["invalidated_structures"], ["x"])
-            self.assertEqual(out["plans"]["BTCUSDC"]["long"]["status"], "pending")
-            self.assertEqual(self._read(self.bak)["protections"], {"keep": 1})
-            with open(self.path, "w", encoding="utf-8") as f:
-                f.write("{")
-            out2 = planner.write_state_merge(result)
-            self.assertEqual(out2["protections"], {"keep": 1})
-            self.assertEqual(out2["invalidated_structures"], ["x"])
-            self.assertEqual(self._read(self.path)["protections"], {"keep": 1})
 
 
 if __name__ == "__main__":

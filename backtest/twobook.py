@@ -25,9 +25,8 @@ from typing import Any
 from bot import e0_b4 as EB
 from bot import rules as R
 from bot import sizing as SZ
-from backtest import cli as bt_cli
 from backtest import data as D
-from backtest import sim as S
+from backtest import specs as S
 
 WARMUP_1H = 80
 WARMUP_4H = 300
@@ -1253,7 +1252,7 @@ def load_twobook_market(
 ) -> tuple[dict, dict, dict]:
     lookback_1h = start_ms - WARMUP_1H * EB.HOUR_MS
     lookback_4h = start_ms - int(warmup_4h) * EB.FOUR_H_MS
-    prog = bt_cli._progress(quiet)
+    prog = S.progress_logger(quiet)
     k1, k4, fr = {}, {}, {}
     for sym in symbols:
         if cache_only:
@@ -1301,7 +1300,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--sizing-preset",
         choices=("fixed", "conservative", "balanced", "aggressive", "aggressive_v2"),
         default="fixed",
-        help="Money-management preset: fixed (default), conservative, balanced (Scheme 5), aggressive (Scheme 7 Base), aggressive_v2 (Scheme 7 Upgraded: 10/20 brake + 50%->30% skim).",
+        help="Money-management preset: fixed (default), conservative, balanced (Scheme 5), aggressive (Scheme 7 Base), aggressive_v2 (Scheme 7 Upgraded + A4: E0 20%%/10-20, B4 10%%/15-25, 50%%->30%% skim).",
     )
     p.add_argument("--slot-frac", type=float, default=None, help="Override compound slot fraction of single-book equity (e.g. 0.20)")
     p.add_argument("--min-slot", type=float, default=None, help="Min compound slot USDC (default 100)")
@@ -1323,17 +1322,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
-    symbols = bt_cli.resolve_symbols(args.t_symbols, args.symbols)
+    symbols = S.resolve_symbols(args.t_symbols, args.symbols)
     if not symbols:
         print("no symbols", file=sys.stderr)
         return 2
-    start_ms = bt_cli._ms(bt_cli._parse_when(args.start, end_of_day=False))
-    end_ms = bt_cli._ms(bt_cli._parse_when(args.end, end_of_day=True))
+    start_ms = S.to_ms(S.parse_when(args.start, end_of_day=False))
+    end_ms = S.to_ms(S.parse_when(args.end, end_of_day=True))
     if end_ms <= start_ms:
         print("end must be after start", file=sys.stderr)
         return 2
     cache_dir = os.path.abspath(args.cache_dir or D.default_cache_dir())
-    specs = bt_cli.load_specs(symbols, args.compress_width, cache_dir, args.cache_only, args.quiet)
+    specs = S.load_specs(symbols, args.compress_width, cache_dir, args.cache_only, args.quiet)
     k1, k4, fr = load_twobook_market(
         symbols, start_ms, end_ms, cache_dir, args.cache_only, args.funding, args.quiet, warmup_4h=args.warmup_4h
     )

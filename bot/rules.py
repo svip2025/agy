@@ -1,57 +1,29 @@
-"""RULES_v2026-11-21.2 — structure entries, 10x slot stops, staged stop trail."""
+"""Shared price/qty rounding, compression detection, sizing, and stop primitives for E0 + B4."""
 from __future__ import annotations
 import datetime as dt
 import math
 import os
-import re
 from typing import Any
 
 from bot.paths import RULES_DIR
 
-VERSION = "RULES_v2026-11-21.2"
-RULES_PATH = os.path.join(RULES_DIR, "RULES_v2026-11-21.2.md")
+VERSION = "E0_B4"
+RULES_PATH = os.path.join(RULES_DIR, "E0_B4.md")
 SYMBOLS = ("BTCUSDC", "ETHUSDC")
 
-# Risk — user 2026-11-21 (10x / 50% slot-stop). Entry triggers remain structural.
+# Default per-slot risk primitives (10x / 5% initial stop cap).
 BASE_PRINCIPAL = 5000.0
 N_SLOTS = 5
-SLOT_USDC = 1000.0  # fixed; profits do not auto-expand
-MAX_LEVERAGE = 20  # hard ceiling; this version does not use more than FIXED_LEVERAGE
-FIXED_LEVERAGE = 10  # always 10x; no longer back-solved from structure distance
-SLOT_LOSS_PCT = 0.50  # max loss as fraction of slot margin
+SLOT_USDC = 1000.0
+MAX_LEVERAGE = 20
+FIXED_LEVERAGE = 10
+SLOT_LOSS_PCT = 0.50
 LOSS_CAP = SLOT_USDC * SLOT_LOSS_PCT  # 500 USDC
 STOP_PCT = SLOT_LOSS_PCT / FIXED_LEVERAGE  # 5% price distance at 10x
 MIN_RR = 2.0
 
-# Staged stop trail — user 2026-11-21 (RULES_v2026-11-21.2). New entries only.
-TRAIL_RULES = "RULES_v2026-11-21.2"
 FEE_ROUND_TRIP_PCT = 0.0008  # ~bilateral taker 0.04%+0.04%
-TRAIL_T1_R = 1.0
-TRAIL_T2_R = 1.5
-TRAIL_RETRACE_R = 0.3
-TRAIL_MARK_MAX_ABS_R = 5.0  # reject non-price samples (e.g. premium-index klines)
 SHANGHAI = dt.timezone(dt.timedelta(hours=8))
-# Grandfathered opens that must never be trailed (algo ids + fill/protect fingerprint).
-LEGACY_OPENS = (
-    {
-        "symbol": "BTCUSDC",
-        "side": "short",
-        "entry": 58896.0,
-        "sl": 62392.6,
-        "tp": 51920.8,
-        "sl_algo": 1000000295376202,
-        "tp_algo": 1000000295376208,
-    },
-    {
-        "symbol": "ETHUSDC",
-        "side": "short",
-        "entry": 1625.54,
-        "sl": 1759.67,
-        "tp": 1360.16,
-        "sl_algo": 1000000295296292,
-        "tp_algo": 1000000295296298,
-    },
-)
 
 COMPRESS_MAX_WIDTH = {"BTCUSDC": 0.0090, "ETHUSDC": 0.0130}
 COMPRESS_VOL_RATIO = 0.70
@@ -448,53 +420,7 @@ def build_plans_for_symbol(
     return {}, f"{sym} no structure"
 
 
-# --- Staged stop trail (RULES_v2026-11-21.2) ---------------------------------
-
-_RULE_VER_RE = re.compile(r"^RULES_v(\d{4})-(\d{2})-(\d{2})\.(\d+)$")
-_TRAIL_MIN_VERSION = (2026, 11, 21, 2)
-
-
-def _parse_rule_version(version) -> tuple[int, int, int, int] | None:
-    if not version:
-        return None
-    m = _RULE_VER_RE.match(str(version).strip())
-    if not m:
-        return None
-    return tuple(int(g) for g in m.groups())
-
-
-def rules_enable_trail(version) -> bool:
-    """Only positions frozen under 21.2+ get the staged trail. Missing/older versions do not."""
-    parsed = _parse_rule_version(version)
-    if parsed is None:
-        return False
-    return parsed >= _TRAIL_MIN_VERSION
-
-
-def _px_close(a, b, tick: float) -> bool:
-    try:
-        return abs(float(a) - float(b)) <= max(tick, 0.0) * 0.6 + 1e-12
-    except (TypeError, ValueError):
-        return False
-
-
-def is_legacy_open(sym: str, side: str, entry=None, sl=None, tp=None, algo_ids=None) -> bool:
-    """True for the grandfathered BTC/ETH shorts that must never be trailed or repriced."""
-    ids = {int(x) for x in (algo_ids or []) if x is not None}
-    for row in LEGACY_OPENS:
-        if row["symbol"] != sym or row["side"] != side:
-            continue
-        if row["sl_algo"] in ids or row["tp_algo"] in ids:
-            return True
-        tick = TICK.get(sym, 0.01)
-        if entry is not None and sl is not None:
-            if _px_close(entry, row["entry"], tick) and _px_close(sl, row["sl"], tick):
-                return True
-        if entry is not None and tp is not None:
-            if _px_close(entry, row["entry"], tick) and _px_close(tp, row["tp"], tick):
-                return True
-    return False
-
+# --- R-multiple & stop comparison helpers -----------------------------------
 
 def r_distance(entry: float, initial_sl: float) -> float:
     return abs(float(entry) - float(initial_sl))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests RULES_v2026-11-21.2 — synthetic candles, no exchange writes."""
+"""Unit tests for shared bot.rules primitives — synthetic candles, no exchange writes."""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from bot import rules as R
@@ -22,7 +22,7 @@ def assert_true(cond, msg):
         raise AssertionError(msg)
 
 def test_version():
-    assert_true(R.VERSION == "RULES_v2026-11-21.2", R.VERSION)
+    assert_true(R.VERSION == "E0_B4", R.VERSION)
     assert_true(R.SLOT_USDC == 1000 and R.N_SLOTS == 5 and R.MAX_LEVERAGE == 20, "risk consts")
     assert_true(R.FIXED_LEVERAGE == 10, "fixed lev")
     assert_true(R.LOSS_CAP == 500, "loss cap")

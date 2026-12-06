@@ -24,6 +24,7 @@ import random
 import signal
 import sys
 import time
+import uuid
 from typing import Any
 
 from bot import e0_b4 as EB
@@ -182,6 +183,7 @@ class TwoBookDaemon:
         self.b4_roll_house_money = bool(b4_roll_house_money)
         self.started_at = time.time()
         self.tick_count = 0
+        self._tick_close_attempts: set[tuple[str, str]] = set()
         self.last_error = ""
         self._stop = False
         self._filters_installed = False
@@ -190,6 +192,7 @@ class TwoBookDaemon:
         self._kline_stagger_ms = (inst_hash % 5) * 3_500 + random.randint(2_500, 4_500)
         self._kline_pause_sec = 0.25
         self._state = self._load_or_init_state()
+        self._flush_trade_outbox()
 
     # -- logging & persistence --
 
@@ -203,14 +206,41 @@ class TwoBookDaemon:
         except OSError:
             pass
 
-    def _append_trade(self, row: dict[str, Any]) -> None:
-        self._equity_dirty = True
-        try:
-            ensure_parent(self.trades_path)
-            with open(self.trades_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
-        except OSError:
-            pass
+    def _write_trade_once(self, row: dict[str, Any]) -> None:
+        """The FIFO outbox only replays the most recently appended trade after a crash."""
+        payload = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+        ensure_parent(self.trades_path)
+        with open(self.trades_path, "a+b") as f:
+            end = f.seek(0, os.SEEK_END)
+            f.seek(max(0, end - max(4096, len(payload) + 1)))
+            tail = f.read()
+            last = tail.rstrip(b"\n").rsplit(b"\n", 1)[-1]
+            try:
+                previous = json.loads(last) if last else None
+            except (ValueError, UnicodeDecodeError):
+                previous = None
+            if isinstance(previous, dict) and previous.get("trade_id") == row["trade_id"]:
+                if not tail.endswith(b"\n"):
+                    f.write(b"\n")
+            elif tail and not tail.endswith(b"\n") and payload.startswith(last):
+                f.write(payload[len(last):])  # Finish this interrupted append.
+            else:
+                if tail and not tail.endswith(b"\n"):
+                    f.write(b"\n")
+                f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+
+    def _flush_trade_outbox(self) -> None:
+        outbox = self._state.get("trade_outbox", [])
+        while outbox:
+            try:
+                self._write_trade_once(outbox[0])
+            except OSError as ex:
+                self.log(f"ERROR trade journal write pending: {ex}")
+                return
+            outbox.pop(0)
+            self._save()
 
     def _maybe_append_equity(self, e0_eq: float, b4_eq: float) -> None:
         now = time.time()
@@ -399,6 +429,202 @@ class TwoBookDaemon:
             except Exception as ex:
                 self.log(f"ACCOUNT wallet check warning: {ex}")
 
+    def _market_pending(self, book_key: str, pos_key: str, kind: str | None = None) -> bool:
+        return any(o["pos_key"] == pos_key and (kind is None or o["kind"] == kind)
+                   for o in self._state[book_key].get("market_orders", {}).values())
+
+    def _market_symbol_pending(self, sym: str) -> bool:
+        for key in ("e0", "b4"):
+            book = self._state[key]
+            if any(o["symbol"] == sym for o in book.get("market_orders", {}).values()):
+                return True
+            if any(o["symbol"] == sym for o in book.get("retired_stops", {}).values()):
+                return True
+            if any((p.get("symbol") or k) == sym and
+                   (p.get("market_close_retry") or p.get("sl_resize_pending") or p.get("sl_replacement"))
+                   for k, p in book["positions"].items()):
+                return True
+        return False
+
+    def _submit_market_order(self, book_key: str, order: dict, mark: float) -> bool:
+        """Journal the exact client ID before the POST. An unknown outcome is never re-sent."""
+        bs = self._state[book_key]
+        pending = bs.setdefault("market_orders", {})
+        cid, sym = order["cid"], order["symbol"]
+        close = order["kind"] == "close"
+        slot = f"{order['kind']}:{order['pos_key']}"
+        if cid in pending or bs.get("last_market_cids", {}).get(slot) == cid:
+            return False
+        if not close and self._market_symbol_pending(sym):
+            return False
+        if close and any(s["symbol"] == sym and (s.get("needs_review") or s.get("unsettled_fill"))
+                         for key in ("e0", "b4") for s in self._state[key].get("retired_stops", {}).values()):
+            self.log(f"ERROR {sym} market close deferred until the conflicting stop fill is reconciled")
+            return False
+        if close and self.tick_count:
+            leg = (book_key, order["pos_key"])
+            if leg in self._tick_close_attempts:
+                return False
+            self._tick_close_attempts.add(leg)
+        order.update(applied_qty=0.0, applied_value=0.0, applied_fee=0.0)
+        pending[cid] = order
+        self._save()
+        send = self.adapter.close_position_market if close else self.adapter.place_market_entry
+        try:
+            reply = send(sym, order["side"], order["qty"], cid)
+        except Exception as ex:
+            self.log(f"ERROR market submit outcome unknown {cid}: {ex}")
+        else:
+            if not reply.get("ok"):
+                self.log(f"ERROR market submit {cid}: {reply}")
+                # Only explicit pre-execution refusals are terminal here. Transport/server
+                # errors and duplicate-client-ID replies can follow an accepted request.
+                error = reply.get("error")
+                code = error.get("retCode") if isinstance(error, dict) else None
+                if code in (10001, 10003, 10004, 10005, 110004, 110007, 110012, 110017):
+                    self._finish_market_order(book_key, order)
+                    return False
+        return self._check_market_order(book_key, order, mark, attempts=5)
+
+    def _finish_market_order(self, book_key: str, order: dict) -> None:
+        bs = self._state[book_key]
+        bs["market_orders"].pop(order["cid"], None)
+        slot = f"{order['kind']}:{order['pos_key']}"
+        bs.setdefault("last_market_cids", {})[slot] = order["cid"]
+        self._save()
+
+    def _correct_market_fee(self, book_key: str, order: dict, total_fee: float) -> bool:
+        """Settle a revised cumulative fee even if no new quantity filled."""
+        adjustment = total_fee - order["applied_fee"]
+        if abs(adjustment) < 1e-12:
+            return True
+        book = self._state[book_key]
+        pos = book["positions"].get(order["pos_key"])
+        partial = (pos or {}).get("partial_exit")
+        if order["kind"] == "close" and partial:
+            partial["exit_fee"] += adjustment
+            book["realized_pnl"] -= adjustment
+        elif pos and pos.get("entry_cid") == order["cid"]:
+            still_open = min(1.0, pos["qty"] / order["applied_qty"])
+            open_fee = adjustment * still_open
+            pos["entry_fee"] += open_fee
+            if partial:
+                partial["entry_fee"] += adjustment - open_fee
+                book["realized_pnl"] -= adjustment - open_fee
+        else:
+            self.log(f"ERROR fee correction for closed or conflicting lot {order['cid']}; reconciliation required")
+            return False
+        book["wallet"] -= adjustment
+        book["fees_paid"] += adjustment
+        order["applied_fee"] = total_fee
+        self._save()
+        return True
+
+    def _apply_market_report(self, book_key: str, order: dict, info: dict, mark: float) -> bool:
+        """Apply only the increase in cumulative execution value/qty; return True on a proven terminal outcome."""
+        cid, sym = order["cid"], order["symbol"]
+        if (info.get("client_order_id") and info["client_order_id"] != cid
+                or info.get("symbol") and info["symbol"] != sym):
+            self.log(f"ERROR unrelated order report for {cid}")
+            return False
+        status = info.get("status")
+        requested = float(order["qty"])
+        applied = float(order["applied_qty"])
+        tol = R.QTY_STEP.get(sym, 0.001) * 1e-7
+        try:
+            qty = float(info["filled_qty"])
+            avg = float(info.get("avg_price") or 0.0)
+        except (KeyError, ValueError, TypeError):
+            return False
+        if (not math.isfinite(qty) or not math.isfinite(avg) or qty < 0
+                or qty > requested + tol or qty < applied - tol):
+            self.log(f"ERROR inconsistent cumulative market fill {cid}: {qty} (applied {applied}, requested {requested})")
+            return False
+        delta = qty - applied
+        try:
+            value = float(info["filled_value"]) if info.get("filled_value") is not None else qty * avg
+            fee = None if info.get("fee") is None else float(info["fee"])
+        except (ValueError, TypeError):
+            return False
+        if not math.isfinite(value) or (fee is not None and not math.isfinite(fee)):
+            return False
+        if delta > tol:
+            if order["kind"] == "close":
+                pos = self._state[book_key]["positions"].get(order["pos_key"])
+                if not pos or delta > pos["qty"] + tol:
+                    self.log(f"ERROR market close {cid} exceeds remaining local position; reconciliation required")
+                    return False
+            price = (value - order["applied_value"]) / delta
+            if not math.isfinite(price) or price <= 0 or avg <= 0:
+                return False
+            total_fee = fee if fee is not None else order["applied_fee"] + delta * price * DEFAULT_TAKER_FEE_EST
+            fee_delta = total_fee - order["applied_fee"]
+            apply = self._apply_market_close_fill if order["kind"] == "close" else self._apply_market_entry_fill
+            # The fill cursor and accounting are committed by the same statefile save
+            # before protection is touched. Reload that checkpoint if application fails.
+            order.update(applied_qty=qty, applied_value=value, applied_fee=total_fee,
+                         fill_ms=info.get("updated_ms") or int(time.time() * 1000))
+            try:
+                apply(book_key, order, delta, price, fee_delta, mark)
+            except Exception:
+                self._state = statefile.load_state(self.state_path, log=self.log)
+                raise
+        elif qty > 0:
+            if value and not math.isclose(value, order["applied_value"], rel_tol=1e-8, abs_tol=1e-8):
+                self.log(f"ERROR cumulative market value changed without new fills {cid}; reconciliation required")
+                return False
+            if fee is not None and not self._correct_market_fee(book_key, order, fee):
+                return False
+        full = qty > 0 and abs(qty - requested) <= tol
+        if full or status in ("CANCELLED", "CANCELED", "REJECTED", "EXPIRED") or (status == "FILLED" and qty > 0):
+            if not full:
+                self.log(f"ERROR market {cid} terminal {status}: confirmed {qty}/{requested}")
+            self._finish_market_order(book_key, order)
+            return True
+        return False
+
+    def _check_market_order(self, book_key: str, order: dict, mark: float, attempts: int = 1) -> bool:
+        sym, cid = order["symbol"], order["cid"]
+        for attempt in range(attempts):
+            try:
+                report = self.adapter.get_order_by_cid(sym, cid)
+            except Exception as ex:
+                self.log(f"ERROR market order lookup {cid}: {ex}")
+                report = {}
+            if self._apply_market_report(book_key, order, report, mark):
+                return math.isclose(order["applied_qty"], order["qty"], rel_tol=1e-10)
+            if self.adapter.backoff_remaining() > 0:
+                return False
+            if attempt + 1 < attempts:
+                time.sleep(0.5)
+
+        # Position risk is aggregate per side. A flat/changed position can also be
+        # caused by another tranche, a resting stop or a manual trade. It has no
+        # exit execution price. Resolve ownership and price from the CID's trades.
+        try:
+            positions = self.adapter.get_positions([sym])
+            actual = sum(float(p["qty"]) for p in positions if p["symbol"] == sym and p["side"] == order["side"])
+        except Exception as ex:
+            actual = None
+            self.log(f"ERROR market position check {cid}: {ex}")
+        executions = getattr(self.adapter, "get_market_executions", None)
+        if executions is not None:
+            try:
+                fills = executions(sym, cid)
+            except Exception as ex:
+                self.log(f"ERROR market executions lookup {cid}: {ex}")
+            else:
+                if (fills and report.get("status") in ("CANCELLED", "FILLED")
+                        and fills.get("filled_qty") is not None and report.get("filled_qty") is not None
+                        and math.isclose(float(fills["filled_qty"]), float(report["filled_qty"]), rel_tol=1e-12, abs_tol=1e-12)
+                        and report.get("client_order_id", cid) == cid and report.get("symbol", sym) == sym):
+                    fills = {**fills, "status": report["status"]}
+                if self._apply_market_report(book_key, order, fills or {}, mark):
+                    return math.isclose(order["applied_qty"], order["qty"], rel_tol=1e-10)
+        self.log(f"ERROR market awaiting confirmation {cid}: applied={order['applied_qty']}/{order['qty']} "
+                 f"exchange_side_qty={actual}")
+        return False
+
     # -- protective SL management (strict place-new-before-cancel-old) --
 
     def _arm_or_amend_sl(
@@ -411,6 +637,8 @@ class TwoBookDaemon:
         reason: str,
     ) -> bool:
         bs = self._state[book_key]
+        if bs["positions"].get(pos_key) is not pos:
+            return False  # A concurrently reported stop has already settled this lot.
         sym = str(pos.get("symbol") or pos_key)
         tranche = str(pos.get("tranche") or bs["book"])
         side = pos["side"]
@@ -421,54 +649,214 @@ class TwoBookDaemon:
             if self.dry_run:
                 self._finalize_closed_position(book_key, pos_key, mark, int(time.time() * 1000), f"dry_{reason}_market", 0.0)
                 return True
-            old_oid = pos.get("sl_order_id")
-            old_cid = pos.get("sl_cid")
+            retry = pos.get("market_close_retry")
+            if not retry or R.sl_is_tighter(side, new_sl, retry["sl"]):
+                pos["market_close_retry"] = {"sl": new_sl, "reason": reason}
+                self._save()
+            if self._market_pending(book_key, pos_key, kind="close"):
+                return False
             bs["sl_seq"] = int(bs.get("sl_seq") or 0) + 1
             cid = _cid(f"{bs['book']}X", sym, side, bs["sl_seq"], int(time.time()) % 100000)
-            r = self.adapter.close_position_market(sym, side, qty, cid)
-            if r.get("ok"):
-                if old_oid or old_cid:
-                    self.adapter.cancel_order(sym, order_id=old_oid, client_order_id=old_cid)
-                info = self.adapter.get_order_by_cid(sym, cid)
-                fill_px = float(info.get("avg_price") or mark)
-                fee = float(info.get("fee") or (qty * fill_px * DEFAULT_TAKER_FEE_EST))
-                self._finalize_closed_position(book_key, pos_key, fill_px, int(time.time() * 1000), f"{reason}_market", fee)
-                return True
-            self.log(f"{tranche} {sym} ERROR market close failed: {r}")
-            return False
+            order = {
+                "kind": "close", "cid": cid, "pos_key": pos_key, "symbol": sym,
+                "side": side, "qty": qty, "reason": pos["market_close_retry"]["reason"],
+            }
+            return self._submit_market_order(book_key, order, mark)
 
-        bs["sl_seq"] = int(bs.get("sl_seq") or 0) + 1
-        new_cid = _cid(f"{bs['book']}S", sym, side, bs["sl_seq"], int(round(new_sl * 100)))
-        old_oid = pos.get("sl_order_id")
-        old_cid = pos.get("sl_cid")
         old_sl = pos.get("sl")
-
-        if self.dry_run:
-            self.log(f"[DRY] {tranche} {sym} {side} SL {old_sl} -> {new_sl} ({reason}) cid={new_cid}")
-            pos["sl"] = float(new_sl)
-            pos["sl_cid"] = new_cid
-            pos["sl_order_id"] = "dry"
-            pos["trail_stage"] = reason
+        replacement = pos.get("sl_replacement")
+        if not replacement:
+            bs["sl_seq"] = int(bs.get("sl_seq") or 0) + 1
+            new_cid = _cid(f"{bs['book']}S", sym, side, bs["sl_seq"], int(round(new_sl * 100)))
+            replacement = {"cid": new_cid, "sl": float(new_sl), "qty": qty, "reason": reason}
+            if self.dry_run:
+                self.log(f"[DRY] {tranche} {sym} {side} SL {old_sl} -> {new_sl} ({reason}) cid={new_cid}")
+                pos.update(sl=float(new_sl), sl_cid=new_cid, sl_order_id="dry", sl_qty=qty, trail_stage=reason)
+                pos.pop("sl_resize_pending", None)
+                self._save()
+                return True
+            pos["sl_replacement"] = replacement
             self._save()
-            return True
+        cid = replacement["cid"]
+        if not replacement.get("accepted"):
+            # Reuse this persisted CID if interrupted between the POST and the state write.
+            placed = self.adapter.place_reduce_stop(sym, side, replacement["qty"], replacement["sl"], cid)
+            if placed.get("ok"):
+                replacement["order_id"] = placed.get("order_id")
+                replacement["accepted"] = True
+                self._save()
+            else:
+                # A duplicate CID or a transport error can mean the first POST already landed.
+                prior = self.adapter.get_order_by_cid(sym, cid)
+                if prior.get("status") not in ("OPEN", "FILLED"):
+                    error = placed.get("error") or {}
+                    code = error.get("retCode") if isinstance(error, dict) else None
+                    if code is not None and code > 0 and code not in (10014, 110072):
+                        pos.pop("sl_replacement", None)
+                        self._save()
+                    self.log(f"{tranche} {sym} ERROR place_reduce_stop failed (keeping old SL {old_sl}): {placed}")
+                    return False
+                replacement.update(accepted=True, order_id=prior.get("order_id"))
+                self._save()
 
-        # STRICT ORDER: place new SL FIRST; only cancel old SL after new SL succeeds.
-        placed = self.adapter.place_reduce_stop(sym, side, qty, new_sl, new_cid)
-        if not placed.get("ok"):
-            self.log(f"{tranche} {sym} ERROR place_reduce_stop failed (keeping old SL {old_sl}): {placed}")
+        # An acknowledgement alone cannot authorize removing the previous protection.
+        info = self.adapter.get_order_by_cid(sym, cid)
+        status = info.get("status")
+        filled = float(info.get("filled_qty") or 0)
+        accounted = pos.get("stop_fills", {}).get(cid, {}).get("qty", 0.0)
+        if filled > accounted + 1e-12 or (status == "FILLED" and not filled):
+            self.log(f"{tranche} {sym} replacement SL {cid} has executions; awaiting fill reconciliation")
             return False
-        new_oid = placed.get("order_id") or ""
-        if (old_oid or old_cid) and old_cid != new_cid:
-            cres = self.adapter.cancel_order(sym, order_id=old_oid, client_order_id=old_cid)
-            if not cres.get("ok"):
-                self.log(f"{tranche} {sym} WARN cancel old SL ({old_oid}/{old_cid}) returned: {cres}")
-        pos["sl"] = float(new_sl)
-        pos["sl_cid"] = placed.get("client_order_id") or new_cid
-        pos["sl_order_id"] = new_oid
-        pos["trail_stage"] = reason
+        if status in ("CANCELLED", "FILLED"):
+            pos.pop("sl_replacement", None)
+            self._save()
+            self.log(f"{tranche} {sym} replacement stop {cid} {status}; retaining old SL")
+            return False
+        if status != "OPEN":
+            self.log(f"{tranche} {sym} awaiting exchange confirmation for SL {cid}; retaining old SL")
+            return False
+        working_qty = float(info.get("qty") or replacement["qty"]) - filled
+        matches = math.isclose(working_qty, qty, rel_tol=1e-12, abs_tol=1e-12)
+        if not matches and pos.get("sl_cid"):
+            # More fills arrived while this replacement was pending. Keep the original
+            # stop until another replacement can cover the exact remaining quantity.
+            self._retire_stop(bs, pos_key, pos, replacement.get("order_id"), cid)
+            pos.pop("sl_replacement")
+            pos["sl_resize_pending"] = True
+            self._save()
+            self._cancel_retired_stops(book_key)
+            return False
+        old_cid = pos.get("sl_cid")
+        self._retire_stop(bs, pos_key, pos, pos.get("sl_order_id"), old_cid)
+        pos.update(sl=replacement["sl"], sl_cid=cid, sl_order_id=info.get("order_id") or replacement.get("order_id"),
+                   sl_qty=working_qty, trail_stage=replacement["reason"])
+        pos.pop("sl_replacement")
+        if matches:
+            pos.pop("sl_resize_pending", None)
+        else:
+            pos["sl_resize_pending"] = True
+        retry = pos.get("market_close_retry")
+        if (matches and retry and not R.sl_through_mark(side, pos["sl"], mark)
+                and (pos["sl"] == retry["sl"] or R.sl_is_tighter(side, pos["sl"], retry["sl"]))):
+            pos.pop("market_close_retry")
         self._save()
-        self.log(f"{tranche} {sym} {side} SL armed {old_sl} -> {new_sl} ({reason}) oid={new_oid}")
-        return True
+        self._cancel_retired_stops(book_key)
+        self.log(f"{tranche} {sym} {side} SL {cid} {status} qty={pos['sl_qty']} trigger={pos['sl']}")
+        return matches and not pos.get("sl_resize_pending")
+
+    @staticmethod
+    def _retire_stop(bs, pos_key, pos, oid, cid):
+        if oid or cid:
+            bs.setdefault("retired_stops", {})[cid or str(oid)] = {
+                "symbol": pos.get("symbol") or pos_key, "oid": oid, "cid": cid, "pos_key": pos_key,
+                "owner": pos.get("entry_cid") or pos.get("opened_ms"),
+                "accounted_qty": pos.get("stop_fills", {}).get(cid, {}).get("qty", 0.0),
+                "retired_at": int(time.time()),
+            }
+
+    def _cancel_retired_stops(self, book_key):
+        retired = self._state[book_key].get("retired_stops", {})
+        for key, stop in list(retired.items()):
+            try:
+                if key not in retired or stop.get("needs_review"):
+                    continue
+                result = self.adapter.cancel_order(stop["symbol"], order_id=stop["oid"], client_order_id=stop["cid"])
+                if stop["cid"]:
+                    # Some exchanges reject repeat cancellations even when the first succeeded.
+                    info = self.adapter.get_order_by_cid(stop["symbol"], stop["cid"])
+                    if info.get("filled_qty") is None:
+                        retired_age = time.time() - float(stop.get("retired_at") or time.time())
+                        if (
+                            info.get("status") == "NOT_FOUND"
+                            and result.get("ok")
+                            and retired_age >= 86400
+                            and self.adapter.backoff_remaining() <= 0
+                        ):
+                            executions = getattr(self.adapter, "get_market_executions", None)
+                            fills = executions(stop["symbol"], stop["cid"]) if executions is not None else {}
+                            if fills and float(fills.get("filled_qty") or 0.0) > stop["accounted_qty"] + 1e-12:
+                                info = {**fills, "status": "CANCELLED"}
+                            elif not fills and stop["accounted_qty"] <= 1e-12:
+                                retired.pop(key, None)
+                                self._save()
+                                self.log(f"{book_key} INFO retired SL {key} expired from 24h history with no fills; cleared")
+                                continue
+                            else:
+                                continue
+                        else:
+                            continue
+                    filled = float(info["filled_qty"])
+                    if filled > stop["accounted_qty"] + 1e-12:
+                        pos_key = stop.get("pos_key")
+                        pos = self._state[book_key]["positions"].get(pos_key)
+                        if (not pos or not stop.get("owner") or stop["owner"] != (pos.get("entry_cid") or pos.get("opened_ms"))
+                                or filled - stop["accounted_qty"] > pos["qty"] + 1e-12):
+                            stop["needs_review"] = True
+                            self._save()
+                            self.log(f"{book_key} ERROR retired SL {key} fill exceeds its identifiable lot; reconciliation required")
+                            continue
+                        if not stop.get("unsettled_fill"):
+                            stop["unsettled_fill"] = True
+                            self._save()
+                        self._settle_stop_report(book_key, pos_key, stop["cid"], info, None, retired=stop)
+                    if stop.get("unsettled_fill"):
+                        continue
+                    if filled < stop["accounted_qty"] - 1e-12 or (info.get("status") == "FILLED" and not filled):
+                        continue
+                    if info.get("status") not in ("CANCELLED", "FILLED"):
+                        self.log(f"{book_key} WARN cancellation pending for retired SL {key}: {info.get('status')}")
+                        continue
+                elif not result.get("ok"):
+                    self.log(f"{book_key} WARN cancellation pending for retired SL {key}: {result}")
+                    continue
+            except Exception as ex:
+                if self._state[book_key].get("retired_stops") is not retired:
+                    # Settlement restored its durable checkpoint; abandon stale references.
+                    raise
+                self.log(f"{book_key} WARN retired SL {key} cancellation failed: {ex}")
+                continue
+            retired.pop(key, None)
+            self._save()
+
+    def _apply_market_close_fill(self, book_key, order, qty, price, fee, mark):
+        self._apply_exit_fill(book_key, order["pos_key"], qty, price, fee, mark, f"{order['reason']}_market",
+                              exit_ms=order.get("fill_ms"))
+
+    def _apply_exit_fill(self, book_key, pos_key, qty, price, fee, mark, reason, *,
+                         exit_ms=None, filled_stop_cid=None, stop_terminal=False):
+        bs = self._state[book_key]
+        pos = bs["positions"][pos_key]
+        remaining = float(pos["qty"])
+        if math.isclose(qty, remaining, rel_tol=1e-12, abs_tol=1e-12):
+            self._finalize_closed_position(book_key, pos_key, price, exit_ms or int(time.time() * 1000),
+                                           reason, fee, settled_stop_cid=filled_stop_cid if stop_terminal else None)
+            return
+        if not 0 < qty < remaining:
+            raise ValueError(f"close fill {qty} exceeds remaining position {remaining} for {pos_key}")
+
+        # Realize this portion once and keep the unallocated entry fee on the open lot.
+        entry = float(pos["entry"])
+        entry_fee = float(pos.get("entry_fee") or 0.0) * qty / remaining
+        gross = _gross_pnl(pos["side"], entry, price, qty)
+        bs["wallet"] += gross - fee
+        bs["realized_pnl"] += gross - entry_fee - fee
+        bs["fees_paid"] += fee
+        partial = pos.setdefault("partial_exit", {"qty": 0.0, "value": 0.0, "gross": 0.0, "entry_fee": 0.0, "exit_fee": 0.0})
+        partial["qty"] += qty
+        partial["value"] += price * qty
+        partial["gross"] += gross
+        partial["entry_fee"] += entry_fee
+        partial["exit_fee"] += fee
+        pos["qty"] = remaining - qty
+        pos["entry_fee"] = float(pos.get("entry_fee") or 0.0) - entry_fee
+        pos["sl_resize_pending"] = True
+        self._save()
+        self.log(f"{book_key} {pos_key} partial exit ({reason}) qty={qty} price={price} remaining={pos['qty']}")
+        # The old valid stop can cover the remainder while the desired tighter stop
+        # is through the mark. Never start a second market close from this callback.
+        sl = float(pos["sl"])
+        if not filled_stop_cid and not R.sl_through_mark(pos["side"], sl, mark):
+            self._arm_or_amend_sl(book_key, pos_key, pos, sl, mark, pos.get("trail_stage") or "resize_sl")
 
     def _finalize_closed_position(
         self,
@@ -478,12 +866,21 @@ class TwoBookDaemon:
         exit_ms: int,
         reason: str,
         exit_fee: float,
+        *, settled_stop_cid: str | None = None,
     ) -> None:
         bs = self._state[book_key]
         pos = bs["positions"].pop(pos_key, None)
         if not pos:
             return
         sym = str(pos.get("symbol") or pos_key)
+        if not self.dry_run:
+            cid = pos.get("sl_cid")
+            if not settled_stop_cid or settled_stop_cid != cid:
+                self._retire_stop(bs, pos_key, pos, pos.get("sl_order_id"), cid)
+            pending = pos.get("sl_replacement")
+            if pending and pending["cid"] != settled_stop_cid:
+                cid = pending["cid"]
+                self._retire_stop(bs, pos_key, pos, pending.get("order_id"), cid)
         tranche = str(pos.get("tranche") or bs["book"])
         entry = float(pos["entry"])
         qty = float(pos["qty"])
@@ -494,12 +891,24 @@ class TwoBookDaemon:
         bs["wallet"] = float(bs["wallet"]) + gross - float(exit_fee)
         bs["realized_pnl"] = float(bs["realized_pnl"]) + net
         bs["fees_paid"] = float(bs["fees_paid"]) + float(exit_fee)
+        partial = pos.get("partial_exit")
+        if partial:
+            total_qty = qty + partial["qty"]
+            exit_px = (exit_px * qty + partial["value"]) / total_qty
+            gross += partial["gross"]
+            entry_fee += partial["entry_fee"]
+            exit_fee += partial["exit_fee"]
+            net = gross - entry_fee - exit_fee
+            # Late entry fills can change the open lot's basis after a partial exit.
+            entry = exit_px + (gross if side == "short" else -gross) / total_qty
+            qty = total_qty
         bs["trade_count"] = int(bs["trade_count"]) + 1
         if net > 0:
             bs["wins"] = int(bs["wins"]) + 1
         if book_key == "b4" and tranche == "B4":
             bs["cooldowns"][f"{sym}:{side}"] = EB.b4_next_eligible(exit_ms)
         rec = {
+            "trade_id": uuid.uuid4().hex,
             "time": _now_iso(),
             "book": bs["book"],
             "tranche": tranche,
@@ -518,8 +927,12 @@ class TwoBookDaemon:
             "trail_stage": pos.get("trail_stage"),
             "wallet_after": round(float(bs["wallet"]), 4),
         }
-        self._append_trade(rec)
+        self._equity_dirty = True
+        self._state.setdefault("trade_outbox", []).append(rec)
         self._save()
+        self._flush_trade_outbox()
+        if not self.dry_run:
+            self._cancel_retired_stops(book_key)
         self.log(
             f"{tranche} CLOSED {sym} {side} {entry}->{exit_px} qty={qty} "
             f"net={net:+.2f} reason={reason} wallet={bs['wallet']:.2f}"
@@ -527,7 +940,54 @@ class TwoBookDaemon:
 
     # -- reconciliation (runs on startup and every tick) --
 
+    def _settle_stop_report(self, book_key, pos_key, cid, info, mark, *, retired=None):
+        pos = self._state[book_key]["positions"][pos_key]
+        sym = pos.get("symbol") or pos_key
+        if (info.get("client_order_id") and info["client_order_id"] != cid
+                or info.get("symbol") and info["symbol"] != sym):
+            raise ValueError(f"unrelated stop report for {cid}")
+        qty = float(info.get("filled_qty") or 0)
+        previous = pos.get("stop_fills", {}).get(cid, {})
+        delta = qty - previous.get("qty", 0.0)
+        if delta <= R.QTY_STEP.get(sym, 0.001) * 1e-7:
+            return
+        value = (float(info["filled_value"]) if info.get("filled_value") is not None
+                 else qty * float(info.get("avg_price") or 0))
+        price = (value - previous.get("value", 0.0)) / delta
+        fee = float(info["fee"]) if info.get("fee") is not None else value * DEFAULT_TAKER_FEE_EST
+        if not all(math.isfinite(n) for n in (qty, price, fee)) or price <= 0:
+            raise ValueError(f"unpriced stop execution {cid}")
+        pos.setdefault("stop_fills", {})[cid] = {"qty": qty, "value": value, "fee": fee}
+        if retired is not None:
+            # This cursor and the remaining lot are committed by the same save.
+            retired["accounted_qty"] = qty
+            retired.pop("unsettled_fill", None)
+        try:
+            self._apply_exit_fill(book_key, pos_key, delta, price, fee - previous.get("fee", 0.0),
+                                  mark if mark is not None else price, "sl_filled", exit_ms=info.get("updated_ms"),
+                                  filled_stop_cid=cid, stop_terminal=info["status"] in ("FILLED", "CANCELLED"))
+        except Exception:
+            self._state = statefile.load_state(self.state_path, log=self.log)
+            raise
+
+    def _reconcile_stop_fills(self, marks: dict) -> dict:
+        """Settle executions on old and replacement stops before applying later market fills."""
+        reports = {}
+        for book_key in ("e0", "b4"):
+            positions = self._state[book_key]["positions"]
+            for pos_key, pos in list(positions.items()):
+                sym = str(pos.get("symbol") or pos_key)
+                cids = [pos.get("sl_cid"), (pos.get("sl_replacement") or {}).get("cid")]
+                for cid in filter(None, cids):
+                    if pos_key not in positions:
+                        break
+                    info = self.adapter.get_order_by_cid(sym, cid)
+                    reports[cid] = info
+                    self._settle_stop_report(book_key, pos_key, cid, info, marks.get(sym))
+        return reports
+
     def reconcile(self, marks: dict[str, float]) -> None:
+        self._flush_trade_outbox()
         if self.dry_run:
             return
         now_ms = int(time.time() * 1000)
@@ -589,6 +1049,19 @@ class TwoBookDaemon:
                 mark = marks.get(sym, fill_px)
                 self._arm_or_amend_sl("e0", sym, pos, float(sl), mark, "initial")
 
+        reports = self._reconcile_stop_fills(marks)
+        pending_closes = set()
+        for book_key in ("e0", "b4"):
+            self._cancel_retired_stops(book_key)
+            for order in list(self._state[book_key].get("market_orders", {}).values()):
+                if order["kind"] == "close":
+                    pending_closes.add((book_key, order["pos_key"]))
+                order_mark = marks.get(order["symbol"])
+                if order_mark is None:
+                    self.log(f"WARN market order {order['cid']} skipped: missing mark for {order['symbol']}")
+                    continue
+                self._check_market_order(book_key, order, order_mark)
+
         # 2. Fetch current exchange positions once for sanity / orphan checks
         ex_pos_qty: dict[tuple[str, str], float] = {}
         try:
@@ -608,31 +1081,38 @@ class TwoBookDaemon:
                 side = pos["side"]
                 mark = marks.get(sym, float(pos["entry"]))
                 sl_cid = pos.get("sl_cid")
+                retry = pos.get("market_close_retry")
+                closing = self._market_pending(book_key, pos_key, kind="close")
+                working_sl_crossed = R.sl_through_mark(side, float(pos["sl"]), mark)
+                if pos.get("sl_replacement") or (pos.get("sl_resize_pending") and not working_sl_crossed):
+                    self._arm_or_amend_sl(book_key, pos_key, pos, float(pos["sl"]), mark, "resize_sl")
+                    # A delayed replacement must not swallow a tighter exit signal.
+                    retry = pos.get("market_close_retry")
+                    if working_sl_crossed or not retry or not R.sl_through_mark(side, retry["sl"], mark):
+                        continue
+                if retry and not closing and (book_key, pos_key) not in pending_closes:
+                    self._arm_or_amend_sl(book_key, pos_key, pos, retry["sl"], mark, retry["reason"])
+                    continue
+                if pos.get("sl_resize_pending") and not closing and not retry:
+                    self._arm_or_amend_sl(book_key, pos_key, pos, float(pos["sl"]), mark, "resize_sl")
+                    continue
+                if closing or retry:
+                    continue
                 if sl_cid:
-                    info = self.adapter.get_order_by_cid(sym, sl_cid)
-                    st = info.get("status")
-                    if st == "FILLED":
-                        exit_px = float(info.get("avg_price") or pos["sl"])
-                        exit_fee = float(info.get("fee") or (float(pos["qty"]) * exit_px * DEFAULT_TAKER_FEE_EST))
-                        exit_ms = int(info.get("updated_ms") or now_ms)
-                        self._finalize_closed_position(book_key, pos_key, exit_px, exit_ms, "sl_filled", exit_fee)
+                    info = reports.get(sl_cid)
+                    if info is None:
+                        info = self.adapter.get_order_by_cid(sym, sl_cid)
+                    if info.get("status") in ("OPEN", "FILLED"):
+                        # New fills are settled by CID in _reconcile_stop_fills.
                         continue
-                    if st == "OPEN":
+                if ex_pos_qty.get((sym, side), 0.0) <= 0.0:
+                    if pos.get("entry_cid") or self._market_pending(book_key, pos_key):
+                        self.log(f"ERROR {tranche} {sym} exchange flat; awaiting attributable exit")
                         continue
-                    # CANCELLED or NOT_FOUND -> check if exchange still holds position
-                    if ex_pos_qty.get((sym, side), 0.0) <= 0.0:
-                        self.log(f"{tranche} {sym} {side} SL {sl_cid} is {st} and exchange pos=0 -> reconciling closed")
-                        self._finalize_closed_position(book_key, pos_key, mark, now_ms, "reconciled_flat", 0.0)
-                        continue
-                    self.log(f"{tranche} {sym} {side} MISSING SL ({st}) while pos open -> re-arming SL={pos['sl']}")
-                    self._arm_or_amend_sl(book_key, pos_key, pos, float(pos["sl"]), mark, "rearm_sl")
-                else:
-                    if ex_pos_qty.get((sym, side), 0.0) <= 0.0:
-                        self.log(f"{tranche} {sym} {side} has no SL and exchange pos=0 -> reconciling closed")
-                        self._finalize_closed_position(book_key, pos_key, mark, now_ms, "reconciled_flat", 0.0)
-                        continue
-                    self.log(f"{tranche} {sym} {side} UNPROTECTED position detected -> arming SL={pos['sl']}")
-                    self._arm_or_amend_sl(book_key, pos_key, pos, float(pos["sl"]), mark, "recover_sl")
+                    self._finalize_closed_position(book_key, pos_key, mark, now_ms, "reconciled_flat", 0.0)
+                    continue
+                self.log(f"{tranche} {sym} {side} missing SL; restoring protection at {pos['sl']}")
+                self._arm_or_amend_sl(book_key, pos_key, pos, float(pos["sl"]), mark, "rearm_sl" if sl_cid else "recover_sl")
 
         # 4. Cross-check aggregate virtual qty vs exchange qty
         virt_qty: dict[tuple[str, str], float] = {}
@@ -702,6 +1182,8 @@ class TwoBookDaemon:
                     self._save()
                 continue
 
+            if self._market_symbol_pending(sym):
+                continue
             # B. Flat on sym: detect compression box & sync OCO conditional entries
             ref4 = float(c4[-1]["c"])
             det = (
@@ -779,10 +1261,63 @@ class TwoBookDaemon:
         e0_s["last_1h_close_ms"] = close_1h_ms
         self._save()
 
+    def _apply_market_entry_fill(
+        self, book_key: str, order: dict[str, Any], qty: float, price: float, fee: float, mark: float,
+    ) -> None:
+        """Apply one newly confirmed fill to its originating B4 tranche."""
+        book = self._state[book_key]
+        positions = book["positions"]
+        sym, side, pos_key = order["symbol"], order["side"], order["pos_key"]
+        is_roll = order["kind"] == "roll"
+        pos = positions.get(pos_key)
+        if pos is None:
+            initial_sl = EB.b4_initial_stop(sym, side, price)
+            pos = {
+                "symbol": sym, "side": side, "entry_cid": order["cid"],
+                "tranche": f"B4_R{order['roll_index']}" if is_roll else "B4",
+                "qty": qty, "entry": price, "entry_fee": fee, "leverage": order["leverage"],
+                "sl": initial_sl, "initial_sl": initial_sl, "opened_ms": order["opened_ms"],
+                "hh_since_entry": price, "ll_since_entry": price,
+                "sl_cid": None, "sl_order_id": None, "trail_stage": "initial",
+            }
+            positions[pos_key] = pos
+            if not is_roll:
+                pos["roll_count"] = 0
+        else:
+            if pos.get("entry_cid") != order["cid"] or pos["side"] != side:
+                raise RuntimeError(f"Market fill {order['cid']} conflicts with {pos_key}")
+            old_qty = float(pos["qty"])
+            pos["qty"] = old_qty + qty
+            pos["entry"] = (old_qty * float(pos["entry"]) + qty * price) / pos["qty"]
+            pos["entry_fee"] = float(pos["entry_fee"]) + fee
+            pos["hh_since_entry"] = max(float(pos["hh_since_entry"]), price)
+            pos["ll_since_entry"] = min(float(pos["ll_since_entry"]), price)
+            pos["initial_sl"] = EB.b4_initial_stop(sym, side, pos["entry"])
+            if R.sl_is_tighter(side, pos["initial_sl"], pos["sl"]):
+                pos["sl"] = pos["initial_sl"]
+
+        if is_roll:
+            core = positions.get(sym)
+            # The core can close while a rolled market order is awaiting confirmation.
+            if core and (core.get("entry_cid") or core["opened_ms"]) == order["core_identity"]:
+                core["roll_count"] = max(int(core.get("roll_count", 0)), order["roll_index"])
+                core["last_roll_px"] = pos["entry"]
+        else:
+            pos["last_roll_px"] = pos["entry"]
+            pos["core_init_qty"] = pos["qty"]
+            pos["core_init_lev"] = round(pos["qty"] * pos["entry"] / order["equity_before"], 6)
+
+        book["wallet"] -= fee
+        book["fees_paid"] += fee
+        pos["sl_resize_pending"] = True
+        self._save()
+        self.log(f"{pos['tranche']} ENTRY FILL {sym} {side} qty={qty} px={price} position={pos['qty']}")
+        self._arm_or_amend_sl(book_key, pos_key, pos, pos["sl"], mark, pos["trail_stage"])
+
     # -- B4 Mo constant-leverage floating-profit rolling --
 
     def _maybe_b4_mo_roll(self, sym: str, marks: dict[str, float], now_ms: int) -> None:
-        if not self.b4_mo_roll:
+        if not self.b4_mo_roll or self._market_symbol_pending(sym):
             return
         b4_s = self._state["b4"]
         core = b4_s["positions"].get(sym)
@@ -849,52 +1384,11 @@ class TwoBookDaemon:
             return
 
         self.adapter.ensure_symbol_setup(sym, lev)
-        res = self.adapter.place_market_entry(sym, side, qty, cid)
-        if not res.get("ok"):
-            self.log(f"B4_R{next_idx} ERROR place_market_entry {sym} {side}: {res}")
-            return
-
-        fill_px = mark
-        fill_qty = qty
-        entry_fee = qty * mark * DEFAULT_TAKER_FEE_EST
-        for _ in range(3):
-            info = self.adapter.get_order_by_cid(sym, cid)
-            if info.get("status") == "FILLED" and float(info.get("avg_price") or 0) > 0:
-                fill_px = float(info["avg_price"])
-                fill_qty = float(info.get("filled_qty") or qty)
-                entry_fee = float(info.get("fee") or (fill_qty * fill_px * DEFAULT_TAKER_FEE_EST))
-                break
-            time.sleep(0.5)
-
-        sl_exact = EB.b4_initial_stop(sym, side, fill_px)
-        b4_s["wallet"] = float(b4_s["wallet"]) - entry_fee
-        b4_s["fees_paid"] = float(b4_s["fees_paid"]) + entry_fee
-        roll_pos = {
-            "symbol": sym,
-            "tranche": f"B4_R{next_idx}",
-            "side": side,
-            "entry": fill_px,
-            "qty": fill_qty,
-            "leverage": lev,
-            "sl": float(sl_exact),
-            "initial_sl": float(sl_exact),
-            "opened_ms": now_ms,
-            "entry_fee": entry_fee,
-            "hh_since_entry": fill_px,
-            "ll_since_entry": fill_px,
-            "sl_cid": None,
-            "sl_order_id": None,
-            "trail_stage": "initial",
-        }
-        b4_s["positions"][pos_key] = roll_pos
-        core["roll_count"] = next_idx
-        core["last_roll_px"] = fill_px
-        self._save()
-        self.log(
-            f"B4_R{next_idx} ROLLED {sym} {side} px={fill_px} qty={fill_qty} sl={sl_exact} "
-            f"(fav={fav_move*100:.1f}% init_lev={core_init_lev:.2f}x)"
-        )
-        self._arm_or_amend_sl("b4", pos_key, roll_pos, float(sl_exact), marks.get(sym, fill_px), "initial")
+        self._submit_market_order("b4", {
+            "kind": "roll", "cid": cid, "symbol": sym, "side": side, "qty": qty,
+            "pos_key": pos_key, "leverage": lev, "opened_ms": now_ms, "roll_index": next_idx,
+            "core_identity": core.get("entry_cid") or core["opened_ms"],
+        }, mark)
 
     # -- B4 bar processing --
 
@@ -974,6 +1468,8 @@ class TwoBookDaemon:
             )
             if age_ms <= B4_ENTRY_MAX_DELAY_MS and slot_usdc > 0.0:
                 for sym in self.symbols:
+                    if self._market_symbol_pending(sym):
+                        continue
                     if any(str(p.get("symbol") or k) == sym for k, p in b4_s["positions"].items()):
                         continue
                     ctx = contexts[sym]
@@ -1003,50 +1499,10 @@ class TwoBookDaemon:
                         continue
                     eq_before = max(1.0, float(b4_s["wallet"]) + _book_unrealized(b4_s["positions"], marks))
                     self.adapter.ensure_symbol_setup(sym, lev)
-                    res = self.adapter.place_market_entry(sym, side, qty, cid)
-                    if not res.get("ok"):
-                        self.log(f"B4 ERROR place_market_entry {sym} {side}: {res}")
-                        continue
-                    # Fetch exact fill price & fee (retry briefly if exchange lags a few hundred ms)
-                    fill_px = mark
-                    fill_qty = qty
-                    entry_fee = qty * mark * DEFAULT_TAKER_FEE_EST
-                    for _ in range(3):
-                        info = self.adapter.get_order_by_cid(sym, cid)
-                        if info.get("status") == "FILLED" and float(info.get("avg_price") or 0) > 0:
-                            fill_px = float(info["avg_price"])
-                            fill_qty = float(info.get("filled_qty") or qty)
-                            entry_fee = float(info.get("fee") or (fill_qty * fill_px * DEFAULT_TAKER_FEE_EST))
-                            break
-                        time.sleep(0.5)
-                    sl_exact = EB.b4_initial_stop(sym, side, fill_px)
-                    b4_s["wallet"] = float(b4_s["wallet"]) - entry_fee
-                    b4_s["fees_paid"] = float(b4_s["fees_paid"]) + entry_fee
-                    pos = {
-                        "symbol": sym,
-                        "tranche": "B4",
-                        "side": side,
-                        "entry": fill_px,
-                        "qty": fill_qty,
-                        "leverage": lev,
-                        "sl": float(sl_exact),
-                        "initial_sl": float(sl_exact),
-                        "opened_ms": now_ms,
-                        "entry_fee": entry_fee,
-                        "hh_since_entry": fill_px,
-                        "ll_since_entry": fill_px,
-                        "sl_cid": None,
-                        "sl_order_id": None,
-                        "trail_stage": "initial",
-                        "core_init_qty": fill_qty,
-                        "core_init_lev": round((fill_qty * fill_px) / eq_before, 6),
-                        "last_roll_px": fill_px,
-                        "roll_count": 0,
-                    }
-                    b4_s["positions"][sym] = pos
-                    self._save()
-                    self.log(f"B4 ENTERED {sym} {side} px={fill_px} qty={fill_qty} sl={sl_exact} lev={lev}x")
-                    self._arm_or_amend_sl("b4", sym, pos, float(sl_exact), marks.get(sym, fill_px), "initial")
+                    self._submit_market_order("b4", {
+                        "kind": "entry", "cid": cid, "symbol": sym, "side": side, "qty": qty,
+                        "pos_key": sym, "leverage": lev, "opened_ms": now_ms, "equity_before": eq_before,
+                    }, mark)
             elif age_ms > B4_ENTRY_MAX_DELAY_MS:
                 self.log(f"B4 STALE_4H_SKIP age={age_ms/60000:.1f}m > 15m")
             b4_s["last_4h_close_ms"] = latest_4h_close
@@ -1059,6 +1515,7 @@ class TwoBookDaemon:
 
     def tick(self) -> None:
         self.tick_count += 1
+        self._tick_close_attempts.clear()
         self.bootstrap()
         if self.adapter.backoff_remaining() > 0:
             self.log(f"BACKOFF active ({self.adapter.backoff_remaining():.1f}s remaining); skipping tick")

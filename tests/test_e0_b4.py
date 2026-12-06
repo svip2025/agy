@@ -215,7 +215,7 @@ class TestTwoBookIntegration(unittest.TestCase):
         )
 
     def test_foreign_symbol_spec_overlay_and_restores_rules(self):
-        from backtest import sim as S
+        from backtest import specs as S
 
         n_days = 32
         k4, k1 = [], []

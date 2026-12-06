@@ -331,8 +331,7 @@
     if (mDot) mDot.className = `m-tab-dot ${badgeCls}`;
 
     const tbInstances = getTwobookInstances().filter((x) => x && x.available);
-    const tbOpenPos = tbInstances.reduce((acc, inst) => acc + (inst?.combined?.open_positions || 0), 0);
-    const openPos = tbOpenPos + (state.live?.legacy?.state?.positions?.length || 0);
+    const openPos = tbInstances.reduce((acc, inst) => acc + (inst?.combined?.open_positions || 0), 0);
     const logCnt = st.counts?.log_files || 0;
     const runCnt = st.counts?.backtest_runs || 0;
 
@@ -482,8 +481,6 @@
     const tbList = Array.isArray(st.processes.twobook_instances) && st.processes.twobook_instances.length
       ? st.processes.twobook_instances
       : [st.processes.twobook];
-    const dm = st.processes.daemon;
-    const ob = st.processes.observe;
 
     const tbCardsHtml = tbList
       .map((tb) => {
@@ -499,21 +496,7 @@
       })
       .join("");
 
-    const extraCardsHtml =
-      (dm && dm.status && dm.status !== "offline"
-        ? renderProcessCard("21.2 守护进程", "bot.daemon", dm, [
-            ["延迟", dm.age_sec != null ? `${dm.age_sec}s` : "--"],
-            ["PID", dm.pid ? `${dm.pid}` : "--"],
-          ])
-        : "") +
-      (ob && ob.status && ob.status !== "offline"
-        ? renderProcessCard("行情观测循环", "bot.observe", ob, [
-            ["延迟", ob.age_sec != null ? `${ob.age_sec}s` : "--"],
-            ["阶段", ob.stage || "--"],
-          ])
-        : "");
-
-    $("overview-process-grid").innerHTML = tbCardsHtml + extraCardsHtml;
+    $("overview-process-grid").innerHTML = tbCardsHtml;
 
     // TwoBook Equity & Brake Panel
     const allInst = getTwobookInstances().filter((x) => x && x.available && x.combined);
@@ -576,8 +559,8 @@
       $("ov-tb-body").innerHTML = `
         <div class="empty-state">
           <strong>双账本前推引擎当前未在本地运行</strong>
-          面板会自动监听 <code>runtime/twobook_state.json</code> 与 <code>runtime/twobook_heartbeat.json</code>；如需只读观察行情可先运行：
-          <br /><code>python3 -m bot.observe --cycles 10</code>
+          面板会自动监听 <code>runtime/twobook*_state.json</code> 与 <code>runtime/twobook*_heartbeat.json</code>；如需启动纸面模式可运行：
+          <br /><code>python3 -m bot.twobook_daemon --paper</code>
         </div>
       `;
     }
@@ -1189,39 +1172,6 @@
 
       renderLiveTrades();
     }
-
-    // Legacy 21.2 pane (only show tab when runtime/state.json exists)
-    const leg = live.legacy;
-    const hasLegacy = Boolean(leg && leg.available && leg.state);
-    const legacyTabBtn = document.querySelector('#view-live .subtab[data-live-tab="legacy"]');
-    const liveSubtabs = document.querySelector("#view-live .subtabs");
-    if (legacyTabBtn) legacyTabBtn.style.display = hasLegacy ? "" : "none";
-    if (liveSubtabs) liveSubtabs.style.display = hasLegacy ? "" : "none";
-    if (!hasLegacy) {
-      $("live-twobook-pane").style.display = "block";
-      $("live-legacy-pane").style.display = "none";
-      $("live-legacy-body").innerHTML = "";
-    } else {
-      const s = leg.state;
-      $("live-legacy-body").innerHTML = `
-        <div class="kpi-grid">
-          <div class="kpi-card"><div class="kpi-label">规则版本</div><div class="kpi-value" style="font-size:16px;">${esc(s.rules || "--")}</div><div class="kpi-sub">${esc(s.daemon || "--")}</div></div>
-          <div class="kpi-card"><div class="kpi-label">账户权益</div><div class="kpi-value">${fmtNum(s.equity)}</div><div class="kpi-sub">初始 ${fmtNum(s.start)}</div></div>
-          <div class="kpi-card"><div class="kpi-label">未实现盈亏</div><div class="kpi-value ${clsSign(s.unrealized)}">${fmtSigned(s.unrealized)}</div><div class="kpi-sub">已实现 ${fmtSigned(s.realized_approx)}</div></div>
-          <div class="kpi-card"><div class="kpi-label">仓位槽位</div><div class="kpi-value">${s.slots_used || 0}</div><div class="kpi-sub">Slot ${fmtNum(s.slot_usdc, 0)}</div></div>
-        </div>
-        <div class="grid grid-2">
-          <div>
-            <div class="chart-title" style="margin-bottom:6px;">持仓（${(s.positions || []).length}） / 条件单（${(s.algo_open || []).length}）</div>
-            <pre class="mono" style="background:#080b10;padding:10px;border-radius:6px;overflow:auto;max-height:260px;font-size:13.5px;">${esc(JSON.stringify({ positions: s.positions, algo_open: s.algo_open }, null, 2))}</pre>
-          </div>
-          <div>
-            <div class="chart-title" style="margin-bottom:6px;">计划 Plans / 保护 Protections / 失效结构</div>
-            <pre class="mono" style="background:#080b10;padding:10px;border-radius:6px;overflow:auto;max-height:260px;font-size:13.5px;">${esc(JSON.stringify({ plans: s.plans, protections: s.protections, invalidated: s.invalidated_structures }, null, 2))}</pre>
-          </div>
-        </div>
-      `;
-    }
   }
 
   function renderLiveTrades() {
@@ -1499,7 +1449,7 @@
                 <div class="run-item-top">
                   <input type="checkbox" class="cmp-cb" data-cmp-id="${esc(r.id)}" ${checked} title="勾选加入多组对比" />
                   <span class="run-name" title="${esc(r.id)}">${esc(r.id)}</span>
-                  <span class="pill ${r.kind === "twobook" ? "pill-cyan" : "pill-violet"}">${r.kind === "twobook" ? "E0+B4" : "21.2"}</span>
+                  <span class="pill ${r.kind === "twobook" ? "pill-cyan" : "pill-violet"}">${r.kind === "twobook" ? "E0+B4" : "单账本"}</span>
                 </div>
                 <div class="run-stats">
                   <span class="${clsSign(r.return_pct)}">${fmtPct(r.return_pct, 2, true)}</span>
@@ -1960,15 +1910,7 @@
     $("cmp-hist-pnl-filter").addEventListener("change", rerenderCmpHist);
     $("cmp-hist-search").addEventListener("input", rerenderCmpHist);
 
-    // Live subtabs
-    document.querySelectorAll("[data-live-tab]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const t = btn.dataset.liveTab;
-        document.querySelectorAll("[data-live-tab]").forEach((b) => b.classList.toggle("active", b === btn));
-        $("live-twobook-pane").style.display = t === "twobook" ? "block" : "none";
-        $("live-legacy-pane").style.display = t === "legacy" ? "block" : "none";
-      });
-    });
+    // Live trade filters
     $("live-trade-book-filter").addEventListener("change", renderLiveTrades);
     $("live-trade-search").addEventListener("input", renderLiveTrades);
 

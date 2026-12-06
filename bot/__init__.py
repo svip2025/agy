@@ -1,1 +1,1 @@
-"""Paper trading bot package (RULES_v2026-11-21.2)."""
+"""AGY Quant Bot package (E0 + B4 independent two-book strategy)."""

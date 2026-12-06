@@ -9,7 +9,7 @@
   <title>AGY Quant Monitor — 只读监控与多方案面板</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/styles.css?v=9" />
+  <link rel="stylesheet" href="/styles.css?v=10" />
 </head>
 <body>
   <div class="app-shell">
@@ -283,11 +283,6 @@
 
         <!-- VIEW 3: LIVE BOOKS & POSITIONS -->
         <section class="view" id="view-live">
-          <div class="subtabs">
-            <button class="subtab active" data-live-tab="twobook">E0 + B4 双账本</button>
-            <button class="subtab" data-live-tab="legacy">RULES_v2026-11-21.2 单账本</button>
-          </div>
-
           <div id="live-twobook-pane">
             <div class="scroll-chips-wrap" id="live-instance-wrap" style="display:none;">
               <div class="chip-group scroll-chips" id="live-instance-switcher"></div>
@@ -343,18 +338,6 @@
                 </div>
               </div>
               <div class="panel-body" id="live-trades-table"></div>
-            </div>
-          </div>
-
-          <div id="live-legacy-pane" style="display:none;">
-            <div class="panel">
-              <div class="panel-header">
-                <div>
-                  <h2>21.2 策略模拟盘状态（runtime/state.json）</h2>
-                  <span class="panel-sub">兼容查看旧版守护进程仓位、条件单、计划与失效结构</span>
-                </div>
-              </div>
-              <div class="panel-body" id="live-legacy-body"></div>
             </div>
           </div>
         </section>
@@ -416,7 +399,6 @@
                   <div class="chip-group" id="bt-kind-chips">
                     <button class="chip active" data-kind="all">全部</button>
                     <button class="chip" data-kind="twobook">E0+B4</button>
-                    <button class="chip" data-kind="single">21.2</button>
                   </div>
                   <select class="select select-sm" id="bt-sort">
                     <option value="mtime">按时间</option>
@@ -581,7 +563,7 @@
     </div>
   </div>
 
-  <script src="/charts.js?v=9"></script>
-  <script src="/app.js?v=9"></script>
+  <script src="/charts.js?v=10"></script>
+  <script src="/app.js?v=10"></script>
 </body>
 </html>

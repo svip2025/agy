@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import random
 import threading
@@ -475,21 +476,96 @@ class BybitAdapter:
             )
             if r.get("retCode") == 0:
                 lst = (r.get("result") or {}).get("list") or []
-                if lst:
-                    return self._normalize_order(lst[0])
-        rh = self._request(
-            "GET",
-            "/v5/order/history",
-            {"category": self.category, "symbol": sym, "orderLinkId": cid, "limit": 5},
-        )
-        if rh.get("retCode") == 0:
-            lst = (rh.get("result") or {}).get("list") or []
-            if lst:
-                return self._normalize_order(lst[0])
+                for row in lst:
+                    if row.get("orderLinkId") == cid and row.get("symbol") == sym:
+                        return self._normalize_order(row, self.settle_coin)
+        for filt in ("Order", "StopOrder"):
+            rh = self._request(
+                "GET",
+                "/v5/order/history",
+                {"category": self.category, "symbol": sym, "orderLinkId": cid, "orderFilter": filt, "limit": 5},
+            )
+            if rh.get("retCode") == 0:
+                lst = (rh.get("result") or {}).get("list") or []
+                for row in lst:
+                    if row.get("orderLinkId") == cid and row.get("symbol") == sym:
+                        return self._normalize_order(row, self.settle_coin)
         return {"status": "NOT_FOUND", "client_order_id": cid}
 
+    def get_market_executions(self, sym: str, client_order_id: str) -> dict[str, Any]:
+        """Cumulative execution evidence for one CID; fills alone do not establish a terminal status."""
+        cid = str(client_order_id)[:36]
+        if not cid:
+            return {}
+        params = {"category": self.category, "symbol": sym, "orderLinkId": cid, "limit": 100}
+        fills: dict[str, tuple[float, float, float | None, int]] = {}
+        cursors: set[str] = set()
+        # A partial page set must never be used as a cumulative fill or fee.
+        for _ in range(50):
+            result = self._request("GET", "/v5/execution/list", params)
+            page = result.get("result") if result.get("retCode") == 0 else None
+            if not isinstance(page, dict) or not isinstance(page.get("list"), list):
+                return {}
+            for row in page["list"]:
+                if not isinstance(row, dict):
+                    return {}
+                if row.get("symbol") != sym or row.get("orderLinkId") != cid or row.get("execType") != "Trade":
+                    continue
+                exec_id = row.get("execId")
+                if not exec_id:
+                    return {}
+                try:
+                    qty = float(row["execQty"])
+                    price = float(row["execPrice"])
+                    value = float(row.get("execValue") or qty * price)
+                    updated_ms = int(row["execTime"])
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    return {}
+                if not all(math.isfinite(n) and n > 0 for n in (qty, price, value)) or updated_ms < 0:
+                    return {}
+                fee = None
+                if not row.get("feeCurrency") or row["feeCurrency"] == self.settle_coin:
+                    fee = self._fee_amount(row.get("execFee"))
+                fill = (qty, value, fee, updated_ms)
+                if exec_id in fills and fills[exec_id] != fill:
+                    return {}
+                fills[exec_id] = fill
+            cursor = page.get("nextPageCursor")
+            if not cursor:
+                break
+            if cursor in cursors:
+                return {}
+            cursors.add(cursor)
+            params = {**params, "cursor": cursor}
+        else:
+            return {}
+
+        if not fills:
+            return {}
+        quantities, values, fees, timestamps = zip(*fills.values())
+        qty = math.fsum(quantities)
+        value = math.fsum(values)
+        return {
+            "status": "UNKNOWN",
+            "client_order_id": cid,
+            "symbol": sym,
+            "filled_qty": qty,
+            "filled_value": value,
+            "avg_price": value / qty,
+            "fee": None if None in fees else math.fsum(fees),
+            "updated_ms": max(timestamps),
+        }
+
     @staticmethod
-    def _normalize_order(o: dict[str, Any]) -> dict[str, Any]:
+    def _fee_amount(value: Any) -> float | None:
+        try:
+            amount = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return amount if math.isfinite(amount) else None
+
+    @staticmethod
+    def _normalize_order(o: dict[str, Any], settle_coin: str = "USDT") -> dict[str, Any]:
         raw_st = str(o.get("orderStatus") or "")
         if raw_st in ("New", "Untriggered", "PartiallyFilled", "Triggered"):
             st = "OPEN"
@@ -499,6 +575,11 @@ class BybitAdapter:
             st = "CANCELLED"
         else:
             st = raw_st.upper() or "UNKNOWN"
+        detail = o.get("cumFeeDetail")
+        fee = detail.get(settle_coin) if isinstance(detail, dict) and detail else o.get("cumExecFee")
+        executed = o.get("cumExecQty")
+        value = o.get("cumExecValue")
+        filled_qty = float(executed) if executed not in (None, "") else (0.0 if raw_st == "Deactivated" else None)
         return {
             "status": st,
             "raw_status": raw_st,
@@ -507,9 +588,10 @@ class BybitAdapter:
             "symbol": str(o.get("symbol") or ""),
             "side": str(o.get("side") or ""),
             "qty": float(o.get("qty") or 0.0),
-            "filled_qty": float(o.get("cumExecQty") or 0.0),
+            "filled_qty": filled_qty,
+            "filled_value": float(value) if value not in (None, "") else None,
             "avg_price": float(o.get("avgPrice") or 0.0),
-            "fee": float(o.get("cumExecFee") or 0.0),
+            "fee": BybitAdapter._fee_amount(fee),
             "trigger_price": float(o.get("triggerPrice") or 0.0),
             "reduce_only": bool(o.get("reduceOnly")),
             "updated_ms": int(o.get("updatedTime") or 0),
@@ -785,7 +867,7 @@ class BinanceAdapter:
                 "symbol": sym,
                 "filled_qty": float(r.get("quantity") or 0.0) if st == "FILLED" else 0.0,
                 "avg_price": float(r.get("actualPrice") or r.get("triggerPrice") or 0.0),
-                "fee": 0.0,
+                "fee": None,  # This endpoint omits execution commissions.
             }
         ro = self.E.req("/fapi/v1/order", {"symbol": sym, "origClientOrderId": cid})
         if isinstance(ro, dict) and not ro.get("ERR") and ro.get("orderId"):
@@ -799,7 +881,7 @@ class BinanceAdapter:
                 "symbol": sym,
                 "filled_qty": float(ro.get("executedQty") or 0.0),
                 "avg_price": float(ro.get("avgPrice") or 0.0),
-                "fee": 0.0,
+                "fee": None,
             }
         return {"status": "NOT_FOUND", "client_order_id": cid}
 

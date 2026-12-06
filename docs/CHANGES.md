@@ -1,35 +1,19 @@
-# 相对云端原版的导出改动
+# 变更与演进记录
 
-策略与下单逻辑保持 `RULES_v2026-11-09.2`，没有改触发、止损、止盈、仓位或风控数字。原版在 `original-scripts/`。
+## 2026-12-06 — A4 分账本调优、成交确认安全加固与清理旧版 21.2 策略
+- **A4 分账本参数落地（`aggressive_v2`）**：基于 2020–2026 七年全周期及 IS/OOS 严格消融回测，保留 E0 账本 `20%` 基础槽 + `10%/20% → 0.50x/0.25x` 刹车；将 B4 账本独立调整为 `10%` 基础槽 + `15%/25% → 0.75x/0.50x` 刹车，彻底解除 B4 多年困于 0.25x 刹车牢笼的问题，同步至 `bot/sizing.py`、`bot/twobook_daemon.py`、`backtest/twobook.py` 与 Web 面板。
+- **市价成交与保护止损执行安全加固**：
+  - 市价入场/滚仓/平仓前置落盘唯一 `client_order_id`，严格按交易所累计成交增量记账与异常回滚；
+  - 越价平仓改为先确认真实成交量再撤旧止损，支持部分成交按比例结算与剩余仓位重挂止损；
+  - `BybitAdapter` 补齐 `/v5/execution/list` 分页成交查询，并修复 `/v5/order/history` 查条件单（`orderFilter="StopOrder"`）与 `Deactivated` 零成交归一，避免退休止损死锁品种开仓；
+  - 交易流水引入 `trade_outbox` + `fsync` 幂等落盘。
+- **全面移除旧版 `RULES_v2026-11-21.2` 遗留代码**：移除 `bot/daemon.py`、`bot/planner.py`、`bot/observe.py`、`bot/structure_guard.py`、`backtest/sim.py`、`backtest/cli.py`、旧版启动脚本、四代历史规则文档、Web 面板旧版 21.2 页签与对应旧单测；抽取共享回测过滤与时间工具至 `backtest/specs.py`，`python3 -m backtest` 直接入口指向 `backtest.twobook`。
 
-## 未纳入本包（有意排除）
+## 2026-12-05 — E0 + B4 主盘上线、5 方案对照与只读 Web 监控面板
+- **多实例前推部署（Bybit Demo + 4 组纸面对照）**：上线 `aggressive_v2 + B4 MoRoll` Bybit Demo 主盘，并同步运行 `paper7base`、`paper5`、`paper1k`、`paper5k` 四个纯纸面对照实例。
+- **限频与稳定性加固**：`BybitAdapter` 增加幂等 `GET` 抖动重试与 PID 隔离退避文件；`twobook_daemon` 增加小时中段 K 线守卫与多实例错峰拉取，消除 `retCode 10006` 拥堵。
+- **只读 Web 监控面板（`web/`）**：新增净值时间序列采样（`*_equity.jsonl`）、`/api/live/equity` 接口、公网自动隐藏回测入口、多方案对比页（Compare）、桌面/移动端深度适配与 PWA 支持（`manifest.json` + `icon.svg`）。
 
-- `.env`、`account.json`，以及任何 API 密钥/凭据
-- 当前 `state.json`、`heartbeat`、`daemon.pid`、`nfp/`（个人/账户/持仓状态）
-- `daemon.log`、`daemon.out`、`supervise.log`、`supervise.out`（交易与守护日志）
-- `__pycache__/`、备份目录（其中含账户与状态文件）
-
-## 可移植化（仅导出副本）
-
-- `daemon.py`：`ROOT` 改为脚本所在目录；`state.json` / 日志 / pid / 心跳都写在该目录。本地第二心跳默认为 `heartbeat.local`（云端原版是 `/tmp/paper-daemon-heartbeat`），可用环境变量 `PAPER_HEARTBEAT_LOCAL` 覆盖。
-- `rules.py`：增加 `import os`；`RULES_PATH` 改为脚本目录下的 `RULES_v2026-11-09.2.md`。
-- `engine.py`：`.env` 改为可选；也读取同名环境变量；缺少 `.env` 时不再在 import 时崩溃；`BASE` 缺省为 `https://testnet.binancefuture.com`；签名请求在缺少密钥时返回 `ERR=CONFIG`，不发起签名调用。未改超时、下单路径或参数。
-- `planner.py`：原版已按脚本目录定位 `state.json`，导出时未改。
-- `tests/test_resilience.py`：把写死的 `/workspace/paper` 改为测试文件的上一级目录。
-- `tests/test_rules.py`：原版已可移植，未改。
-
-## 本地运行相关（新增或改编）
-
-- 新增 `observe.py`：只读公开行情循环，不需要密钥，网络超时逻辑与 `engine.py` 相同。
-- 新增 `.env.example`、`state.example.json`。空状态模板不能接管已有仓位。
-- 新增 `start_trading_daemon.sh`：必须设置 `PAPER_TRADE_CONFIRM=YES` 才会启动交易；缺 `.env` 或 `state.json` 会拒绝；不会自动把空模板拷成 `state.json`。
-- 改编 `supervise.sh`：心跳改为目录内文件；没有 `/background` cgroup 时跳过（原版在云端盒子上会写入该 cgroup）。监督与重启逻辑相同。
-- `original-scripts/start_daemon.sh`、`supervise.sh`、`disable-screensaver.sh` 仅作对照。原版启动脚本强依赖盒子的 `/background` cgroup 和 `/tmp/paper-daemon-heartbeat`，在普通电脑上会失败或误伤；本地不要直接用它们。`disable-screensaver.sh` 只针对云端桌面，本地无用。
-
-## 规则文档
-
-- `RULES_v2026-11-09.2.md` / `RULES_v2026-11-09.1.md` 正文未改。文中的 `/workspace/paper/...` 是云端路径说明，本地以本目录文件为准。
-
-## 2026-11-13 变动即时通知
-
-新增 notify.py：daemon 成功刷新后对比持仓/条件单/新成交，有变动才 webhook 叫醒 Grok Bot 例行。失败会写入 notify_alerts.jsonl 并重试，不影响交易循环。不因标记价或浮盈推送。
+## 2026-11 — 早期架构与基础设施
+- 引入 `bot/e0_b4.py`、`bot/sizing.py`、`backtest/twobook.py` 与山寨币研究归档 `docs/research/ALTCOIN_E0_B4_RESEARCH.md`。
+- 建立原子写盘与 `.bak` 崩溃恢复（`bot/statefile.py`）以及结构性变动 Webhook 通知（`bot/notify.py`）。
