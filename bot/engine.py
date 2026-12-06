@@ -1,4 +1,9 @@
 import hmac,hashlib,time,urllib.request,urllib.error,urllib.parse,json,os,re,socket,threading
+import tempfile
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 from bot import rules as R
 from bot.paths import RUNTIME_DIR, ensure_parent, resolve_config_file
 
@@ -81,7 +86,8 @@ def _cfg(name, default):
     return os.environ.get(name) or ENV.get(name) or default
 
 
-BACKOFF_PATH = os.environ.get("PAPER_BACKOFF_PATH") or backoff_path_for(BASE)
+BACKOFF_PATH = _cfg("PAPER_BACKOFF_PATH", backoff_path_for(BASE))
+_backoff_mutex = threading.RLock()
 WEIGHT_LIMIT_1M = int(_cfg("PAPER_WEIGHT_LIMIT_1M", 2400))
 WEIGHT_SOFT_1M = int(_cfg("PAPER_WEIGHT_SOFT_1M", 1800))
 BACKOFF_MARGIN_SEC = 3
@@ -101,23 +107,45 @@ RL = {
 
 
 def _save_backoff():
+    tmp = None
     try:
         ensure_parent(BACKOFF_PATH)
-        tmp = BACKOFF_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"until": RL["until"], "reason": RL["reason"]}, f)
-        os.replace(tmp, BACKOFF_PATH)
+        # Lock a stable inode, not the ban file that gets atomically replaced.
+        with open(BACKOFF_PATH + ".lock", "a+b") as lock:
+            if os.name == "nt":
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            _load_backoff()  # Keep a longer ban published by another worker.
+            parent = os.path.dirname(os.path.abspath(BACKOFF_PATH))
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=parent,
+                                             prefix=os.path.basename(BACKOFF_PATH) + ".", suffix=".tmp",
+                                             delete=False) as f:
+                tmp = f.name
+                json.dump({"until": RL["until"], "reason": RL["reason"]}, f)
+            os.replace(tmp, BACKOFF_PATH)
+            tmp = None
     except OSError:
         pass
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
 
 
 def _load_backoff():
     try:
         with open(BACKOFF_PATH) as f:
             d = json.load(f)
-        until = float(d.get("until") or 0)
-        if until > time.time():
-            RL["until"] = min(until, time.time() + BACKOFF_MAX_SEC)
+        if not isinstance(d, dict):
+            return
+        now = time.time()
+        until = min(float(d.get("until") or 0), now + BACKOFF_MAX_SEC)
+        if until > max(now, RL["until"]):
+            RL["until"] = until
             RL["reason"] = str(d.get("reason") or "persisted")
     except (OSError, ValueError, TypeError):
         pass
@@ -128,20 +156,39 @@ def _reset_for_tests():
 
 
 def backoff_remaining() -> float:
-    return max(0.0, RL["until"] - time.time())
+    with _backoff_mutex:
+        _load_backoff()
+        return max(0.0, RL["until"] - time.time())
 
 
 def backoff_info() -> dict:
-    return {"until": RL["until"], "remaining": backoff_remaining(), "reason": RL["reason"]}
+    with _backoff_mutex:
+        remaining = backoff_remaining()
+        return {"until": RL["until"], "remaining": remaining, "reason": RL["reason"]}
 
 
 def set_backoff(until: float, reason: str):
-    now_ts = time.time()
-    until = min(float(until), now_ts + BACKOFF_MAX_SEC)
-    if until > RL["until"]:
-        RL["until"] = until
-        RL["reason"] = reason[:200]
-        _save_backoff()
+    with _backoff_mutex:
+        until = min(float(until), time.time() + BACKOFF_MAX_SEC)
+        if until > RL["until"]:
+            RL["until"] = until
+            RL["reason"] = reason[:200]
+            _save_backoff()
+
+
+def configure_trade_base(base: str, backoff_path: str | None = None):
+    """Load the selected REST host's ban before its first request."""
+    global BASE, BACKOFF_PATH
+    with _backoff_mutex:
+        host_changed = urllib.parse.urlsplit(base).hostname != urllib.parse.urlsplit(BASE).hostname
+        path = backoff_path or _cfg("PAPER_BACKOFF_PATH", backoff_path_for(base))
+        if path != BACKOFF_PATH:
+            RL.update(until=0.0, reason="")
+        if host_changed:
+            RL.update(weight_1m=None, weight_ts=0.0)
+            TS.update(offset_ms=0.0, synced_at=0.0, rtt_ms=None)
+        BASE, BACKOFF_PATH = base, path
+        _load_backoff()
 
 
 _BANNED_UNTIL_RE = re.compile(r"banned until (\d{10,13})")
@@ -310,10 +357,23 @@ def _req_once(path,params=None,signed=True,method="GET"):
 _load_backoff()
 
 
+def req(path, params=None, signed=True, method="GET"):
+    return _req(path, params=params, signed=signed, method=method)
+
+
 def _need_list(data, what):
     if isinstance(data, list):
         return data
     raise RuntimeError(f"{what} failed: {data!r}"[:300])
+
+
+def _is_benign_code(resp, codes) -> bool:
+    if not isinstance(resp, dict):
+        return False
+    if not resp.get("ERR"):
+        return True
+    body = resp.get("body")
+    return isinstance(body, dict) and body.get("code") in codes
 
 
 def price(sym):
@@ -321,6 +381,12 @@ def price(sym):
     if not isinstance(d, dict) or "price" not in d:
         raise RuntimeError(f"price failed: {d!r}"[:300])
     return float(d["price"])
+
+def balances():
+    return _need_list(_req("/fapi/v2/balance"), "balances")
+
+def account():
+    return _req("/fapi/v2/account")
 
 def balance():
     b=_need_list(_req("/fapi/v2/balance"), "balance")
@@ -333,15 +399,44 @@ def positions():
 def open_orders(sym=None):
     return _req("/fapi/v1/openOrders",{"symbol":sym} if sym else {})
 
+def get_position_mode():
+    return _req("/fapi/v1/positionSide/dual")
+
+def set_position_mode(dual_side=True):
+    return _req("/fapi/v1/positionSide/dual",{"dualSidePosition":"true" if dual_side else "false"},method="POST")
+
 def set_leverage(sym,lev):
     return _req("/fapi/v1/leverage",{"symbol":sym,"leverage":lev},method="POST")
 
 def set_margin_isolated(sym):
     return _req("/fapi/v1/marginType",{"symbol":sym,"marginType":"ISOLATED"},method="POST")
 
-def market(sym,side,qty,reduce=False,client_order_id=None):
+def set_isolated_leverage(sym, lev, hedge_mode=True, isolate_margin=True):
+    rm = set_position_mode(bool(hedge_mode))
+    if not isinstance(rm, dict):
+        return {"mode_ok": False, "mode_err": rm}
+    body = rm.get("body") if rm.get("ERR") else rm
+    code = body.get("code") if isinstance(body, dict) else None
+    if code != -4059 and (code != 200 or rm.get("ERR")):
+        return {"mode_ok": False, "mode_err": rm}
+    out = {"mode_ok": True}
+    if isolate_margin:
+        mi = set_margin_isolated(sym)
+        out["margin_ok"] = _is_benign_code(mi, (-4046,))
+        if not out["margin_ok"]:
+            out["margin_err"] = mi
+    rl = set_leverage(sym, int(lev))
+    out["leverage_ok"] = isinstance(rl, dict) and not rl.get("ERR")
+    if not out["leverage_ok"]:
+        out["leverage_err"] = rl
+    return out
+
+def market(sym,side,qty,reduce=False,client_order_id=None,position_side=None):
     p={"symbol":sym,"side":side,"type":"MARKET","quantity":R.fmt_qty(qty,sym)}
-    if reduce: p["reduceOnly"]="true"
+    if position_side in ("LONG", "SHORT"):
+        p["positionSide"]=position_side
+    elif reduce:
+        p["reduceOnly"]="true"
     if client_order_id: p["newClientOrderId"]=str(client_order_id)[:36]
     return _req("/fapi/v1/order",p,method="POST")
 
@@ -360,26 +455,64 @@ def take_profit(sym,side,stopPrice,qty):
 def cancel_all(sym):
     return _req("/fapi/v1/allOpenOrders",{"symbol":sym},method="DELETE")
 
+def place_algo(sym, side, order_type, qty, trigger, reduce=False, cid=None, position_side=None):
+    p = {
+        "algoType": "CONDITIONAL",
+        "symbol": sym,
+        "side": side,
+        "type": order_type,
+        "triggerPrice": R.fmt_price(trigger, sym),
+        "quantity": R.fmt_qty(qty, sym),
+        "workingType": "MARK_PRICE",
+        "timeInForce": "GTC",
+    }
+    if position_side in ("LONG", "SHORT"):
+        p["positionSide"] = position_side
+    elif reduce:
+        p["reduceOnly"] = "true"
+    if cid:
+        p["clientAlgoId"] = str(cid)[:36]
+    return _req("/fapi/v1/algoOrder", p, method="POST")
+
 def algo_entry(sym,side,trigger,qty):
-    return _req("/fapi/v1/algoOrder",{"algotype":"CONDITIONAL","symbol":sym,"side":side,
-        "type":"STOP_MARKET","triggerprice":R.fmt_price(trigger,sym),"quantity":R.fmt_qty(qty,sym),
-        "workingType":"MARK_PRICE","timeInForce":"GTC"},method="POST")
+    return place_algo(sym, side, "STOP_MARKET", qty, trigger, reduce=False)
 
 def algo_sl(sym,side,trigger,qty):
-    return _req("/fapi/v1/algoOrder",{"algotype":"CONDITIONAL","symbol":sym,"side":side,
-        "type":"STOP_MARKET","triggerprice":R.fmt_price(trigger,sym),"quantity":R.fmt_qty(qty,sym),
-        "reduceOnly":"true","workingType":"MARK_PRICE","timeInForce":"GTC"},method="POST")
+    return place_algo(sym, side, "STOP_MARKET", qty, trigger, reduce=True)
 
 def algo_tp(sym,side,trigger,qty):
-    return _req("/fapi/v1/algoOrder",{"algotype":"CONDITIONAL","symbol":sym,"side":side,
-        "type":"TAKE_PROFIT_MARKET","triggerprice":R.fmt_price(trigger,sym),"quantity":R.fmt_qty(qty,sym),
-        "reduceOnly":"true","workingType":"MARK_PRICE","timeInForce":"GTC"},method="POST")
+    return place_algo(sym, side, "TAKE_PROFIT_MARKET", qty, trigger, reduce=True)
 
 def algo_open(sym=None):
     return _req("/fapi/v1/openAlgoOrders",{"symbol":sym} if sym else {})
 
+def open_algos(sym=None):
+    return algo_open(sym)
+
+def cancel_algo(algo_id=None, client_algo_id=None, sym=None):
+    p = {}
+    if sym:
+        p["symbol"] = sym
+    if algo_id is not None and str(algo_id) != "":
+        p["algoId"] = int(algo_id) if str(algo_id).isdigit() else str(algo_id)
+    elif client_algo_id:
+        p["clientAlgoId"] = str(client_algo_id)[:36]
+    else:
+        return {"ERR": "ARGS", "body": {"msg": "need algo_id or client_algo_id"}}
+    return _req("/fapi/v1/algoOrder", p, method="DELETE")
+
+def cancel_regular_order(sym, order_id=None, client_order_id=None):
+    p = {"symbol": sym}
+    if order_id is not None and str(order_id) != "":
+        p["orderId"] = int(order_id) if str(order_id).isdigit() else str(order_id)
+    elif client_order_id:
+        p["origClientOrderId"] = str(client_order_id)[:36]
+    else:
+        return {"ERR": "ARGS", "body": {"msg": "need order_id or client_order_id"}}
+    return _req("/fapi/v1/order", p, method="DELETE")
+
 def algo_cancel_all(sym):
     out=[]
     for o in _need_list(algo_open(sym) or [], "algo_open"):
-        out.append(_req("/fapi/v1/algoOrder",{"algoid":o["algoId"]},method="DELETE"))
+        out.append(cancel_algo(o["algoId"]))
     return out

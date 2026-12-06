@@ -1,0 +1,16 @@
+# Example logrotate policy for AGY runtime logs (copy to /etc/logrotate.d/agy-bot).
+# Note: Only rotate append-only *.log / notify_alerts.jsonl via copytruncate;
+# keep *_trades.jsonl and *_equity.jsonl intact for historical equity curves unless archiving.
+
+/home/debian/bot/agy/runtime/*.log
+/home/debian/bot/agy/runtime/notify_alerts.jsonl
+{
+    daily
+    rotate 14
+    size 50M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}

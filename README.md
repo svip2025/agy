@@ -1,6 +1,8 @@
 # AGY Quant — E0 + B4 双账本量化实盘、回测与监控系统
 
-纯 Python 3 标准库实现（零第三方依赖），面向 **Bybit v5 永续合约（Demo / Live）** 与 **本地高仿真纸面盘（PaperAdapter）** 的独立双账本（**E0 + B4**）交易与监控系统。
+纯 **Python ≥ 3.10** 标准库实现（零第三方依赖），面向 **Bybit v5 永续合约（Demo 前推）**、**Binance Futures Demo（双向持仓 Hedge Mode）** 与 **本地高仿真纸面盘（PaperAdapter）** 的独立双账本（**E0 + B4**）量化前推测试、回测与只读监控系统。
+
+> **安全边界**：当前默认面向模拟盘前推测试（`api-demo.bybit.com` / `demo-fapi.binance.com` + `PaperAdapter`），内置实盘主网安全门（未显式设置 `LIVE_TRADE_CONFIRM=YES` 时拒绝连接主网交易端点）及 `flock` 状态/账户双互斥锁。
 
 - 策略规则全文：[docs/rules/E0_B4.md](docs/rules/E0_B4.md)
 - 回测说明与口径：[docs/BACKTEST.md](docs/BACKTEST.md)
@@ -26,7 +28,7 @@ agy/
 ├── web/            # 严格只读 Web 监控与多方案对比面板（支持移动端 PWA）
 ├── backtest/       # E0 + B4 双账本本地回测引擎（python3 -m backtest / backtest.twobook）
 ├── scripts/        # 启动脚本（start_twobook.sh, start_web.sh）
-├── config/         # 配置模板（.env.example, webhook.json.example）
+├── config/         # 配置与运维模板（.env.example, webhook.json.example, systemd/, logrotate.example）
 ├── docs/           # 规则、回测与研究文档
 ├── runtime/        # 运行期状态、净值采样、成交流水与日志（已 .gitignore）
 ├── backtest_data/  # 回测行情缓存与结果输出（已 .gitignore）
@@ -39,7 +41,7 @@ agy/
 
 系统在同一账户下将**快进快出突破（E0）**与**慢趋势持仓（B4）**拆为两个完全独立的虚拟账本，默认交易 `BTCUSDT,ETHUSDT`（逐仓双向持仓，多空对称）：
 
-- **Book A · E0**：1H 缩量窄幅压缩箱体（BTC `≤ 0.90%` / ETH `≤ 1.30%`，长度 `6..10`）双边 OCO 条件单突破 + 结构止损（5% 硬帽）+ 无固定止盈 + `4H 3×ATR14` 吊灯跟踪止损。
+- **Book A · E0**：1H 缩量窄幅压缩箱体（BTC `≤ 0.90%` / ETH `≤ 1.30%`，长度 `6..10`）双边 OCO 条件单突破（统一按 `MarkPrice` 标记价触发）+ 结构止损（5% 硬帽）+ 无固定止盈 + `4H 3×ATR14` 吊灯跟踪止损。
 - **Book B · B4**：`DIR`（1D EMA20 方向及 5 日斜率 + 4H EMA50）顺势过滤 + 4H 回调延续（`PB`）市价入场 + 固定 5% 初始止损 + 完整日线 `1D 3×ATR14` 吊灯跟踪止损 + 同向 `6×4H` 冷却。
 - **主盘资金管理（`aggressive_v2` + `--b4-mo-roll`）**：
   - **E0 账本**：`20%` 基础槽 + `10%/20%` 回撤刹车（`0.50x / 0.25x`）+ `50% → 30%` 利润抽进金库。
@@ -50,12 +52,12 @@ agy/
 
 ## 快速使用
 
-### 1. 启动双账本守护进程
+### 1. 启动双账本守护进程（Demo 前推 + 纸面对照）
 
-复制 `config/.env.example` 为 `config/.env`（实盘/Bybit Demo 需填入密钥；`--paper` 纸面模式无需密钥）：
+复制 `config/.env.example` 为 `config/.env` 并执行 `chmod 600 config/.env`（Bybit / Binance Demo 需填入模拟盘密钥；`--paper` 纸面模式无需密钥）。`start_twobook.sh` 会在启动前自动校验 Python 版本、API 密钥与 Demo 端点安全门：
 
 ```bash
-# Bybit Demo 主盘（默认 aggressive_v2，开启 B4 恒定杠杆滚仓）
+# Bybit Demo 主盘（默认 aggressive_v2，开启 B4 恒定杠杆滚仓；Binance Demo 只需在 .env 设 EXCHANGE=binance）
 ./scripts/start_twobook.sh --sizing-preset aggressive_v2 --b4-mo-roll
 
 # 多方案纯纸面对照实例（零交易所下单，独立状态文件）
@@ -68,13 +70,15 @@ agy/
 python3 -m bot.twobook_daemon --compare
 ```
 
+常驻进程与日志轮转模板见 `config/systemd/` 与 `config/logrotate.example`。
+
 ### 2. 启动只读 Web 监控面板
 
-严格只读（禁用一切写接口、绝不输出 API Key/Secret、不调用交易所下单接口），支持桌面端与手机端 PWA（添加到主屏幕）：
+严格只读（禁用一切写接口、含 CSP 安全响应头、绝不输出 API Key/Secret、不调用交易所下单接口），支持可选 `WEB_AUTH_TOKEN` 访问鉴权（Bearer / HTTP Basic）及移动端 PWA：
 
 ```bash
 ./scripts/start_web.sh --port 8765
-# 公网隐藏本地回测页签可传 --hide-backtests 或设置 WEB_HIDE_BACKTESTS=1（runs 目录为空时自动隐藏）
+# 非 127.0.0.1 绑定时请设置 WEB_AUTH_TOKEN；公网隐藏回测页签可传 --hide-backtests 或设置 WEB_HIDE_BACKTESTS=1
 ```
 
 面板功能：
@@ -88,9 +92,9 @@ python3 -m bot.twobook_daemon --compare
 不需要 API 密钥，数据来自官方 `https://fapi.binance.com` 并自动增量缓存至 `backtest_data/`：
 
 ```bash
-# 运行 E0 + B4 双账本回测（`python3 -m backtest` 等价于 `python3 -m backtest.twobook`）
+# 运行 E0 + B4 双账本回测（支持 --b4-mo-roll / --b4-roll-hm 与前推主盘 1:1 对齐）
 python3 -m backtest --symbols BTCUSDT,ETHUSDT --start 2024-01-01 --end 2026-12-05 \
-  --starting-equity 10000 --sizing-preset aggressive_v2 --funding --slippage 0.0002
+  --starting-equity 10000 --sizing-preset aggressive_v2 --b4-mo-roll --funding --slippage 0.0002
 ```
 
 ### 4. 运行单元测试

@@ -406,6 +406,87 @@ class WebDashboardTest(unittest.TestCase):
         st_empty = D.get_system_status(runtime_dir=self.runtime, config_dir=self.config, data_dir=empty_data)
         self.assertFalse(st_empty["features"]["backtests"])
 
+    def test_local_only_and_disabled_delivery_are_excluded_from_pending_alerts(self) -> None:
+        with open(os.path.join(self.runtime, "notify_alerts.jsonl"), "w", encoding="utf-8") as f:
+            for record in (
+                {"instance": "twobook", "status": "pending", "webhook_ok": False},
+                {"instance": "twobook", "status": "local_only", "webhook_ok": None},
+                {"instance": "paper", "status": "pending", "webhook_ok": False},
+                {"instance": "paper", "status": "pending", "webhook_ok": False},
+            ):
+                f.write(json.dumps(record) + "\n")
+        configured = D._read_notify_status(self.runtime, self.config)
+        self.assertEqual(configured["recent_alerts_count"], 4)
+        self.assertEqual(configured["pending_alerts_count"], 1)
+        os.remove(os.path.join(self.config, "webhook.json"))
+        disabled = D._read_notify_status(self.runtime, self.config)
+        self.assertEqual(disabled["recent_alerts_count"], 4)
+        self.assertEqual(disabled["pending_alerts_count"], 0)
+
+    def test_csp_auth_token_notify_pending_and_large_jsonl_tail(self) -> None:
+        # 1. Verify CSP header on main responses
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/health", timeout=5) as resp:
+            csp = resp.headers.get("Content-Security-Policy") or ""
+            self.assertIn("default-src 'self'", csp)
+            self.assertIn("frame-ancestors 'none'", csp)
+
+        # 2. Verify notify pending count honors webhook_ok=True and status="sent"
+        alerts_path = os.path.join(self.runtime, "notify_alerts.jsonl")
+        with open(alerts_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"time_beijing": "2026-12-06 10:00:00", "webhook_ok": True, "events": []}) + "\n")
+            f.write(json.dumps({"time_beijing": "2026-12-06 10:05:00", "webhook_ok": False, "status": "pending", "events": []}) + "\n")
+        st = D.get_system_status(runtime_dir=self.runtime, config_dir=self.config, data_dir=self.data)
+        self.assertEqual(st["notify"]["recent_alerts_count"], 2)
+        self.assertEqual(st["notify"]["pending_alerts_count"], 1)
+
+        # 3. Verify _read_jsonl_tail seeks cleanly on multi-hundred-KB files
+        big_jsonl = os.path.join(self.runtime, "big_trades.jsonl")
+        with open(big_jsonl, "w", encoding="utf-8") as f:
+            for idx in range(3000):
+                f.write(json.dumps({"seq": idx, "pad": "x" * 120}) + "\n")
+        tail5 = D._read_jsonl_tail(big_jsonl, limit=5)
+        self.assertEqual([r["seq"] for r in tail5], [2995, 2996, 2997, 2998, 2999])
+
+        # 4. Verify optional WEB_AUTH_TOKEN blocks unauthenticated requests and accepts Bearer & Basic
+        import base64
+
+        auth_srv = create_server(
+            "127.0.0.1",
+            0,
+            runtime_dir=self.runtime,
+            config_dir=self.config,
+            data_dir=self.data,
+            docs_dir=self.docs,
+            auth_token="DEMO_GUARD_TOKEN_42",
+        )
+        auth_port = auth_srv.server_address[1]
+        t = threading.Thread(target=auth_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"http://127.0.0.1:{auth_port}/api/status", timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+            self.assertIn("Basic", ctx.exception.headers.get("WWW-Authenticate") or "")
+
+            req_bearer = urllib.request.Request(
+                f"http://127.0.0.1:{auth_port}/api/health",
+                headers={"Authorization": "Bearer DEMO_GUARD_TOKEN_42"},
+            )
+            with urllib.request.urlopen(req_bearer, timeout=5) as r_ok:
+                self.assertEqual(r_ok.status, 200)
+
+            b64 = base64.b64encode(b"agy:DEMO_GUARD_TOKEN_42").decode("ascii")
+            req_basic = urllib.request.Request(
+                f"http://127.0.0.1:{auth_port}/api/health",
+                headers={"Authorization": f"Basic {b64}"},
+            )
+            with urllib.request.urlopen(req_basic, timeout=5) as r_basic:
+                self.assertEqual(r_basic.status, 200)
+        finally:
+            auth_srv.shutdown()
+            auth_srv.server_close()
+            t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -748,8 +748,13 @@ def verify():
         ctx=EB.B4MarketContext([T._bar_dict(r) for r in raw4])
         cfg=T.TwoBookConfig(symbols=(s,),slippage=.0005)
         ref=NativeB(cfg,{s:ctx})
-        fund=data.load_cached_funding(str(CACHE),s,start,end)
-        ref.set_funding({s:fund})
+        # Compare the two engines on the same hourly funding schedule used by prep().
+        # The main portfolio replay accepts the original millisecond settlement times.
+        hourly_funding = [
+            {**row, "fundingTime": int(row["fundingTime"]) // H * H}
+            for row in data.load_cached_funding(str(CACHE), s, start, end)
+        ]
+        ref.set_funding({s: hourly_funding})
         first,last=indices(s,start,end)
         for b in bars[first:last]: ref.step_hour(s,b)
         ours=independent(s,'B4',BASE,5,'fav',start,end)

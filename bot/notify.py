@@ -23,6 +23,7 @@ WEBHOOK_PATH = resolve_config_file("webhook.json")
 SNAPSHOT_PATH = os.path.join(RUNTIME_DIR, "notify_snapshot.json")
 ALERTS_PATH = os.path.join(RUNTIME_DIR, "notify_alerts.jsonl")
 RETRY_SEC = 60
+MAX_PENDING_EXTRA = 50
 WEBHOOK_TIMEOUT = 8
 
 
@@ -71,7 +72,11 @@ def load_webhook() -> tuple[str, str]:
     cfg = _load_json(WEBHOOK_PATH, {}) or {}
     if not isinstance(cfg, dict):
         return "", ""
-    return (cfg.get("url") or "").strip(), (cfg.get("key") or "").strip()
+    url = (cfg.get("url") or "").strip()
+    key = (cfg.get("key") or "").strip()
+    if url.upper().startswith("PASTE_") or key.upper().startswith("PASTE_"):
+        return "", ""
+    return url, key
 
 
 def norm_pos(p: dict) -> dict | None:
@@ -128,6 +133,7 @@ def snapshot_from_state(s: dict) -> dict:
     algos.sort(key=lambda x: (x["symbol"] or "", x["algoId"]))
     return {
         "time_beijing": fmt_bj(),
+        "updated": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "positions": positions,
         "algos": algos,
         "trade_ids": list(s.get("_trade_ids") or []),
@@ -330,19 +336,25 @@ def fetch_new_trades(prev: dict) -> tuple[list[dict], list[str]]:
     return new_trades, merged_ids
 
 
-def post_webhook(events: list[dict], snapshot: dict) -> bool:
-    url, key = load_webhook()
+def post_webhook(events: list[dict], snapshot: dict, *, webhook: tuple[str, str] | None = None) -> bool:
+    url, key = load_webhook() if webhook is None else webhook
     if not url or not key:
         log("webhook not configured; events queued in notify_alerts.jsonl only")
         return False
+    payload: dict[str, Any] = {
+        "source": snapshot.get("source") or "paper-watch-local",
+        "time_beijing": fmt_bj(),
+        "events": events,
+    }
+    if snapshot.get("mode") == "twobook":
+        payload["instance"] = snapshot.get("instance") or "twobook"
+        payload["exchange"] = snapshot.get("exchange") or ""
+        payload["books"] = snapshot.get("books") or {}
+    else:
+        payload["positions"] = snapshot.get("positions") or {}
+        payload["algos"] = snapshot.get("algos") or []
     body = json.dumps(
-        {
-            "source": "paper-watch-local",
-            "time_beijing": fmt_bj(),
-            "events": events,
-            "positions": snapshot.get("positions") or {},
-            "algos": snapshot.get("algos") or [],
-        },
+        payload,
         ensure_ascii=False,
         default=str,
     ).encode("utf-8")
@@ -368,18 +380,30 @@ def post_webhook(events: list[dict], snapshot: dict) -> bool:
         return False
 
 
-def append_alerts(events: list[dict], webhook_ok: bool) -> None:
+def append_alerts(
+    events: list[dict],
+    webhook_ok: bool | None,
+    *,
+    alerts_path: str | None = None,
+    instance: str = "default",
+) -> bool:
+    target = alerts_path or ALERTS_PATH
     rec = {
         "time_beijing": fmt_bj(),
+        "updated": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "instance": instance,
+        "status": "local_only" if webhook_ok is None else ("sent" if webhook_ok else "pending"),
         "events": events,
         "webhook_ok": webhook_ok,
     }
     try:
-        ensure_parent(ALERTS_PATH)
-        with open(ALERTS_PATH, "a", encoding="utf-8") as f:
+        ensure_parent(target)
+        with open(target, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+        return True
     except OSError as ex:
         log(f"alerts write failed: {type(ex).__name__}")
+        return False
 
 
 def after_cycle(state: dict) -> None:
@@ -452,16 +476,267 @@ def _after_cycle_inner(state: dict) -> None:
         log(f"queued {len(events)} event(s) for retry")
 
 
+def _fmt_num(val: Any, decimals: int = 8) -> str:
+    try:
+        f = float(val or 0.0)
+    except (TypeError, ValueError):
+        return "0"
+    if abs(f) < 1e-12:
+        return "0"
+    return f"{f:.{decimals}f}".rstrip("0").rstrip(".")
+
+
+def twobook_snapshot_from_state(state: dict, *, instance_id: str = "twobook") -> dict:
+    """Build a mark-price-insensitive structural snapshot of E0 + B4 state."""
+    st = state or {}
+    books: dict[str, dict[str, Any]] = {}
+    for bk in ("e0", "b4"):
+        bs = st.get(bk) or {}
+        positions: dict[str, dict[str, Any]] = {}
+        for pos_key, pos in sorted((bs.get("positions") or {}).items()):
+            if not isinstance(pos, dict):
+                continue
+            qty = _fmt_num(pos.get("qty"))
+            if qty == "0":
+                continue
+            positions[str(pos_key)] = {
+                "symbol": str(pos.get("symbol") or pos_key),
+                "tranche": str(pos.get("tranche") or bk.upper()),
+                "side": str(pos.get("side") or ""),
+                "qty": qty,
+                "entry": _fmt_num(pos.get("entry")),
+                "sl": _fmt_num(pos.get("sl")),
+                "trail_stage": str(pos.get("trail_stage") or "initial"),
+            }
+        pending: dict[str, dict[str, Any]] = {}
+        for sym, sides in sorted((bs.get("pending") or {}).items()):
+            if not isinstance(sides, dict):
+                continue
+            for side, ord_d in sorted(sides.items()):
+                if not isinstance(ord_d, dict):
+                    continue
+                pending[f"{sym}:{side}"] = {
+                    "symbol": str(sym),
+                    "side": str(side),
+                    "trigger": _fmt_num(ord_d.get("trigger") or ord_d.get("trigger_px")),
+                    "sl": _fmt_num(ord_d.get("sl") or ord_d.get("initial_sl")),
+                    "qty": _fmt_num(ord_d.get("qty")),
+                }
+        sz = bs.get("sizing") or {}
+        needs_review = sorted(
+            str(k)
+            for k, rstop in (bs.get("retired_stops") or {}).items()
+            if isinstance(rstop, dict) and rstop.get("needs_review")
+        )
+        books[bk] = {
+            "positions": positions,
+            "pending": pending,
+            "sizing": {
+                "skim_count": int(sz.get("skim_count") or 0),
+                "vault_reserved": _fmt_num(sz.get("vault_reserved"), 4),
+                "brake_mult": _fmt_num(sz.get("last_brake_mult", 1.0), 4),
+            },
+            "needs_review": needs_review,
+        }
+    return {
+        "source": "agy-twobook",
+        "mode": "twobook",
+        "instance": instance_id,
+        "exchange": str(st.get("exchange") or ""),
+        "time_beijing": fmt_bj(),
+        "updated": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "books": books,
+    }
+
+
+def _extra_by_fingerprint(events: list[dict]) -> dict[str, dict]:
+    return {event_fingerprint([ev]): ev for ev in events if isinstance(ev, dict)}
+
+
+def diff_twobook_snapshots(
+    prev: dict | None,
+    cur: dict,
+    extra_events: list[dict] | None = None,
+) -> list[dict]:
+    events: list[dict] = []
+    prev_books = (prev or {}).get("books") or {}
+    cur_books = (cur or {}).get("books") or {}
+
+    if prev is not None and prev_books:
+        for bk in ("e0", "b4"):
+            pb = prev_books.get(bk) or {}
+            cb = cur_books.get(bk) or {}
+            book_label = bk.upper()
+
+            p_pos = pb.get("positions") or {}
+            c_pos = cb.get("positions") or {}
+            for pk in sorted(set(p_pos) | set(c_pos)):
+                a, b = p_pos.get(pk), c_pos.get(pk)
+                if a == b:
+                    continue
+                if b and not a:
+                    events.append({"kind": "position_opened", "book": book_label, "pos_key": pk, "after": b})
+                elif a and not b:
+                    events.append({"kind": "position_closed", "book": book_label, "pos_key": pk, "before": a})
+                else:
+                    same_lot = (
+                        a.get("qty") == b.get("qty")
+                        and a.get("entry") == b.get("entry")
+                        and a.get("side") == b.get("side")
+                    )
+                    if same_lot and a.get("sl") != b.get("sl"):
+                        events.append({"kind": "sl_updated", "book": book_label, "pos_key": pk, "before": a, "after": b})
+                    else:
+                        events.append({"kind": "position_changed", "book": book_label, "pos_key": pk, "before": a, "after": b})
+
+            p_pend = pb.get("pending") or {}
+            c_pend = cb.get("pending") or {}
+            for k in sorted(set(p_pend) | set(c_pend)):
+                a, b = p_pend.get(k), c_pend.get(k)
+                if a == b:
+                    continue
+                if b and not a:
+                    events.append({"kind": "pending_placed", "book": book_label, "key": k, "after": b})
+                elif a and not b:
+                    events.append({"kind": "pending_removed", "book": book_label, "key": k, "before": a})
+                else:
+                    events.append({"kind": "pending_changed", "book": book_label, "key": k, "before": a, "after": b})
+
+            p_sz = pb.get("sizing") or {}
+            c_sz = cb.get("sizing") or {}
+            if int(c_sz.get("skim_count") or 0) > int(p_sz.get("skim_count") or 0):
+                events.append({
+                    "kind": "profit_skim",
+                    "book": book_label,
+                    "skim_count": c_sz.get("skim_count"),
+                    "vault_reserved": c_sz.get("vault_reserved"),
+                })
+            if p_sz.get("brake_mult") != c_sz.get("brake_mult"):
+                events.append({
+                    "kind": "drawdown_brake_changed",
+                    "book": book_label,
+                    "before": p_sz.get("brake_mult"),
+                    "after": c_sz.get("brake_mult"),
+                })
+
+            p_rev = set(pb.get("needs_review") or [])
+            c_rev = set(cb.get("needs_review") or [])
+            for rk in sorted(c_rev - p_rev):
+                events.append({"kind": "retired_stop_needs_review", "book": book_label, "stop_key": rk})
+
+    events.extend(_extra_by_fingerprint(extra_events or []).values())
+    return events
+
+
+def after_twobook_tick(
+    state: dict,
+    *,
+    instance_id: str = "twobook",
+    runtime_dir: str | None = None,
+    extra_events: list[dict] | None = None,
+) -> None:
+    """Called by TwoBookDaemon after each tick. Never raises."""
+    try:
+        _after_twobook_tick_inner(
+            state,
+            instance_id=instance_id,
+            runtime_dir=runtime_dir or ROOT,
+            extra_events=extra_events,
+        )
+    except Exception as ex:
+        log(f"after_twobook_tick failed: {type(ex).__name__}: {ex!r}"[:240])
+
+
+def _after_twobook_tick_inner(
+    state: dict,
+    *,
+    instance_id: str,
+    runtime_dir: str,
+    extra_events: list[dict] | None,
+) -> None:
+    snap_name = "notify_snapshot.json" if instance_id == "twobook" else f"notify_{instance_id}_snapshot.json"
+    snap_path = os.path.join(runtime_dir, snap_name)
+    alerts_path = os.path.join(runtime_dir, "notify_alerts.jsonl")
+
+    prev = _load_json(snap_path, None)
+    cur = twobook_snapshot_from_state(state or {}, instance_id=instance_id)
+    previous = prev or {}
+    # Reconciliation reports each active mismatch every tick. Discrete events
+    # such as a second OCO fill can legitimately recur with identical details.
+    incoming = _extra_by_fingerprint(extra_events or [])
+    active = sorted(fp for fp, ev in incoming.items() if ev.get("kind") == "reconcile_mismatch")
+    previously_active = set(previous.get("_active_mismatches") or [])
+    extras = _extra_by_fingerprint(previous.get("_pending_extra") or [])
+    extras.update((fp, ev) for fp, ev in incoming.items() if fp not in previously_active)
+    structural = diff_twobook_snapshots(prev, cur)
+    events = structural + list(extras.values())
+    if active:
+        cur["_active_mismatches"] = active
+    if not events:
+        _atomic_write(snap_path, cur)
+        return
+
+    webhook = load_webhook()
+    if not all(webhook):
+        if append_alerts(events, None, alerts_path=alerts_path, instance=instance_id):
+            _atomic_write(snap_path, cur)
+        return
+
+    # Only failed deliveries retain the old structural baseline. Limit the
+    # persisted extras, including old snapshots written before this bound.
+    retained = list(extras.values())[-MAX_PENDING_EXTRA:]
+    pending = dict(prev or cur)
+    pending.pop("_active_mismatches", None)
+    if active:
+        pending["_active_mismatches"] = active
+    pending["_pending_extra"] = retained
+    fp = event_fingerprint(events)
+    last_try = float(previous.get("_pending_try") or 0)
+    if previous.get("_pending_fp") == fp and (time.time() - last_try) < RETRY_SEC:
+        if pending != prev:
+            _atomic_write(snap_path, pending)
+        return
+
+    webhook_ok = post_webhook(events, cur, webhook=webhook)
+    append_alerts(events, webhook_ok, alerts_path=alerts_path, instance=instance_id)
+    if webhook_ok:
+        _atomic_write(snap_path, cur)
+        log(f"twobook ({instance_id}) notified {len(events)} event(s)")
+    else:
+        pending["_pending_fp"] = event_fingerprint(structural + retained)
+        pending["_pending_try"] = time.time()
+        _atomic_write(snap_path, pending)
+        log(f"twobook ({instance_id}) queued {len(events)} event(s) for retry")
+
+
 def status() -> dict:
     url, key = load_webhook()
     snap = _load_json(SNAPSHOT_PATH, None)
+    if isinstance(snap, dict) and snap.get("mode") == "twobook":
+        books = snap.get("books") or {}
+        pos_cnt = sum(len((b.get("positions") or {})) for b in books.values() if isinstance(b, dict))
+        pend_cnt = sum(len((b.get("pending") or {})) for b in books.values() if isinstance(b, dict))
+        snap_out = {
+            "mode": "twobook",
+            "instance": snap.get("instance") or "twobook",
+            "time_beijing": snap.get("time_beijing"),
+            "updated": snap.get("updated"),
+            "open_positions": pos_cnt,
+            "pending_orders": pend_cnt,
+            "books": books,
+        }
+    elif isinstance(snap, dict):
+        snap_out = {
+            "time_beijing": snap.get("time_beijing"),
+            "updated": snap.get("updated"),
+            "positions": snap.get("positions") or {},
+            "algo_count": len(snap.get("algos") or []),
+        }
+    else:
+        snap_out = None
     return {
         "webhook_configured": bool(url and key),
-        "snapshot": None if snap is None else {
-            "time_beijing": (snap or {}).get("time_beijing"),
-            "positions": (snap or {}).get("positions") or {},
-            "algo_count": len((snap or {}).get("algos") or []),
-        },
+        "snapshot": snap_out,
     }
 
 

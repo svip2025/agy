@@ -112,6 +112,11 @@ class TwoBookConfig:
     d1_chand_m: float = EB.B4_D1CH_M
     sizing: SZ.SizingConfig | None = None
     b4_sizing: SZ.SizingConfig | None = None
+    b4_mo_roll: bool = False
+    b4_roll_house_money: bool = False
+    b4_roll_step_pct: float = 0.10
+    b4_roll_add_frac: float = 0.25
+    b4_roll_max: int = 2
 
 
 def _cfg_dict(cfg: TwoBookConfig) -> dict[str, Any]:
@@ -142,12 +147,23 @@ class BookPosition:
     ll_since_entry: float = 0.0
     mfe_r: float = 0.0
     trail_stage: str = "none"
+    pos_key: str = ""
+    roll_count: int = 0
+    last_roll_px: float = 0.0
+    core_init_qty: float = 0.0
+    core_init_lev: float = 0.0
 
     def __post_init__(self):
+        if not self.pos_key:
+            self.pos_key = str(self.symbol)
         if self.hh_since_entry <= 0.0:
             self.hh_since_entry = float(self.entry)
         if self.ll_since_entry <= 0.0:
             self.ll_since_entry = float(self.entry)
+        if self.last_roll_px <= 0.0:
+            self.last_roll_px = float(self.entry)
+        if self.core_init_qty <= 0.0:
+            self.core_init_qty = float(self.qty)
 
     def margin(self) -> float:
         return (self.qty * self.entry) / max(1, int(self.leverage))
@@ -295,10 +311,12 @@ class _BaseBook:
                     buckets.setdefault(bar_ms, []).append(row)
             self._funding_by_bar[sym] = buckets
 
-    def _apply_funding(self, sym: str, at_ms: int, mark_fallback: float):
-        if not self.cfg.use_funding or sym not in self.positions:
+    def _apply_funding(self, sym: str, at_ms: int, mark_fallback: float, *, at_open: bool | None = None):
+        if not self.cfg.use_funding:
             return
-        pos = self.positions[sym]
+        sym_positions = [p for p in self.positions.values() if p.symbol == sym]
+        if not sym_positions:
+            return
         rows = (self._funding_by_bar.get(sym) or {}).get(at_ms)
         if not rows:
             return
@@ -308,27 +326,30 @@ class _BaseBook:
                 rate = float(row["fundingRate"])
             except (KeyError, TypeError, ValueError):
                 continue
-            key = (sym, ft)
-            if key in self._funding_used:
+            if at_open is not None and (ft == at_ms) != at_open:
                 continue
             mark = row.get("markPrice")
             try:
                 mark = float(mark) if mark not in (None, "") else mark_fallback
             except (TypeError, ValueError):
                 mark = mark_fallback
-            signed_qty = pos.qty if pos.side == "long" else -pos.qty
-            cash = -signed_qty * mark * rate
-            self.wallet += cash
-            pos.funding += cash
-            self.funding_paid += cash
-            self._funding_used.add(key)
-            self.log(at_ms, "funding", symbol=sym, rate=rate, mark=mark, cash=round(cash, 8))
+            for pos in sym_positions:
+                key = (pos.pos_key, ft)
+                if key in self._funding_used:
+                    continue
+                signed_qty = pos.qty if pos.side == "long" else -pos.qty
+                cash = -signed_qty * mark * rate
+                self.wallet += cash
+                pos.funding += cash
+                self.funding_paid += cash
+                self._funding_used.add(key)
+                self.log(at_ms, "funding", symbol=sym, pos_key=pos.pos_key, rate=rate, mark=mark, cash=round(cash, 8))
 
     def equity(self, marks: dict[str, float]) -> float:
         u = 0.0
-        for sym, pos in self.positions.items():
-            if sym in marks:
-                u += _gross(pos.side, pos.entry, marks[sym], pos.qty)
+        for pos in self.positions.values():
+            if pos.symbol in marks:
+                u += _gross(pos.side, pos.entry, marks[pos.symbol], pos.qty)
         return self.wallet + u
 
     def _close(self, pos: BookPosition, exit_px: float, exit_ms: int, reason: str) -> BookTrade:
@@ -365,7 +386,7 @@ class _BaseBook:
             rules=pos.rules,
         )
         self.trades.append(trade)
-        self.positions.pop(pos.symbol, None)
+        self.positions.pop(pos.pos_key or pos.symbol, None)
         self.log(exit_ms, "exit", symbol=pos.symbol, side=pos.side, reason=reason, px=exit_px, net=trade.net_pnl)
         return trade
 
@@ -395,8 +416,8 @@ class _BaseBook:
 
     def _snapshot_open_positions(self, last_marks: dict[str, float]) -> list[dict]:
         out = []
-        for sym, pos in self.positions.items():
-            mark = last_marks.get(sym, pos.entry)
+        for _, pos in self.positions.items():
+            mark = last_marks.get(pos.symbol, pos.entry)
             unreal = _gross(pos.side, pos.entry, mark, pos.qty)
             net_adj = unreal - pos.entry_fee + pos.funding
             out.append(
@@ -606,7 +627,8 @@ class B4Book(_BaseBook):
         self.eligible: dict[tuple[str, str], int] = {}
 
     def _close(self, pos: BookPosition, exit_px: float, exit_ms: int, reason: str) -> BookTrade:
-        self.eligible[(pos.symbol, pos.side)] = EB.b4_next_eligible(exit_ms)
+        if pos.kind == "B4":
+            self.eligible[(pos.symbol, pos.side)] = EB.b4_next_eligible(exit_ms)
         return super()._close(pos, exit_px, exit_ms, reason)
 
     def _update_protection(self, pos: BookPosition, ctx: EB.B4MarketContext, timestamp_ms: int) -> None:
@@ -622,7 +644,7 @@ class B4Book(_BaseBook):
             pos.sl = sl
             pos.trail_stage = "D1CH"
 
-    def _open_signal(self, sym: str, bar: dict, d: int) -> None:
+    def _open_signal(self, sym: str, bar: dict, d: int, open_marks: dict[str, float] | None = None) -> None:
         side = "long" if d == 1 else "short"
         now = bar["t"]
         if now < self.eligible.get((sym, side), 0):
@@ -638,6 +660,7 @@ class B4Book(_BaseBook):
             return
         qty = float(sz["qty"])
         lev = self.effective_leverage(qty * entry, int(sz["leverage"]))
+        eq_before = max(1.0, self.equity(open_marks or {sym: bar["o"]}))
         fee = _fee(qty, entry, self.cfg.taker_fee)
         self.wallet -= fee
         self.fees_paid += fee
@@ -656,37 +679,127 @@ class B4Book(_BaseBook):
             entry_fee=fee,
             hh_since_entry=entry,
             ll_since_entry=entry,
+            pos_key=sym,
+            last_roll_px=entry,
+            core_init_qty=qty,
+            core_init_lev=round((qty * entry) / eq_before, 6),
         )
         self.log(now, "entry", symbol=sym, side=side, entry=entry, stop=sl, qty=qty, signal_ms=now - 1)
 
-    def step_hour(self, sym: str, bar: dict) -> None:
-        now = bar["t"]
-        ctx = self.contexts[sym]
-        pos = self.positions.get(sym)
-        self._apply_funding(sym, now, bar["o"])
-        if pos:
-            self._update_protection(pos, ctx, now - 1)
-            if self._exit_px_gap(pos, bar):
+    def _maybe_mo_roll(self, sym: str, bar: dict, marks: dict[str, float]) -> None:
+        if not self.cfg.b4_mo_roll:
+            return
+        core = self.positions.get(sym)
+        if not core or core.kind != "B4" or core.roll_count >= self.cfg.b4_roll_max:
+            return
+        mark = float(bar["c"])
+        if mark <= 0.0:
+            return
+        ref_px = float(core.last_roll_px or core.entry)
+        fav_move = ((mark - ref_px) / ref_px) if core.side == "long" else ((ref_px - mark) / ref_px)
+        if fav_move < self.cfg.b4_roll_step_pct:
+            return
+        sym_tranches = [p for p in self.positions.values() if p.symbol == sym]
+        sym_unrl = sum(_gross(p.side, p.entry, mark, p.qty) for p in sym_tranches)
+        if sym_unrl <= 0.0:
+            return
+        cur_eq = self.equity({**marks, sym: mark})
+        if cur_eq <= 0.0:
+            return
+        core_init_lev = core.core_init_lev or ((core.core_init_qty * core.entry) / max(1.0, cur_eq))
+        cur_notional = sum(p.qty * mark for p in sym_tranches)
+        avail_notional = core_init_lev * cur_eq - cur_notional
+        if avail_notional <= 0.0:
+            return
+        raw_qty = min(core.core_init_qty * self.cfg.b4_roll_add_frac, avail_notional / mark)
+        fill_px = _fmt_px(sym, slipped_price(core.side, mark, self.cfg.slippage, opening=True))
+        sl = EB.b4_initial_stop(sym, core.side, fill_px)
+        if self.cfg.b4_roll_house_money:
+            existing_worst = sum(_gross(p.side, p.entry, p.sl, p.qty) - p.entry_fee for p in sym_tranches)
+            if existing_worst <= 0.0:
                 return
-        else:
-            d = ctx.signal_b4(now - 1)
-            if not d:
+            loss_per_unit = abs(fill_px - sl) + fill_px * self.cfg.taker_fee * 2.0
+            if loss_per_unit <= 0.0:
                 return
-            self._open_signal(sym, bar, d)
-            pos = self.positions.get(sym)
-            if not pos:
-                return
-        adverse, favorable = (bar["l"], bar["h"]) if pos.side == "long" else (bar["h"], bar["l"])
-        ordered = (favorable, adverse) if self.cfg.path == "favorable-first" else (adverse, favorable)
-        r_dist = R.r_distance(pos.entry, pos.initial_sl)
-        fav_r = R.favorable_r(pos.side, pos.entry, favorable, r_dist)
-        if fav_r > pos.mfe_r:
-            pos.mfe_r = fav_r
-        for price in ordered:
-            if self._try_exit_at(pos, price, bar["close_t"]):
-                return
-        pos.hh_since_entry = max(pos.hh_since_entry, bar["h"])
-        pos.ll_since_entry = min(pos.ll_since_entry, bar["l"])
+            raw_qty = min(raw_qty, existing_worst / loss_per_unit)
+        step = R.QTY_STEP[sym]
+        qty = float(R.fmt_qty(math.floor(raw_qty / step) * step, sym))
+        if qty < R.MIN_QTY[sym] or (qty * fill_px) < R.MIN_NOTIONAL[sym]:
+            return
+        next_idx = core.roll_count + 1
+        pos_key = f"{sym}#R{next_idx}"
+        if pos_key in self.positions:
+            return
+        fee = _fee(qty, fill_px, self.cfg.taker_fee)
+        self.wallet -= fee
+        self.fees_paid += fee
+        close_ms = bar["close_t"]
+        self.positions[pos_key] = BookPosition(
+            symbol=sym,
+            side=core.side,
+            kind=f"B4_R{next_idx}",
+            entry=fill_px,
+            qty=qty,
+            leverage=core.leverage,
+            sl=sl,
+            initial_sl=sl,
+            opened_ms=close_ms,
+            plan_id=f"{sym}_B4_R{next_idx}_{close_ms}",
+            rules="B4",
+            entry_fee=fee,
+            hh_since_entry=fill_px,
+            ll_since_entry=fill_px,
+            pos_key=pos_key,
+        )
+        core.roll_count = next_idx
+        core.last_roll_px = fill_px
+        self.log(close_ms, "roll_entry", symbol=sym, pos_key=pos_key, side=core.side, entry=fill_px, stop=sl, qty=qty)
+
+    def step_hour(self, sym: str, bar: dict, marks: dict[str, float] | None = None) -> None:
+        """Single-symbol replay with externally managed sizing."""
+        self.step_portfolio_hour({sym: bar}, {sym: bar["o"]}, marks or {sym: bar["c"]}, size_at_open=False)
+
+    def step_portfolio_hour(
+        self, bars: dict[str, dict], open_marks: dict[str, float], close_marks: dict[str, float],
+        *, size_at_open: bool = True,
+    ) -> None:
+        now = next(iter(bars.values()))["t"]
+        held_at_open = {pos.symbol for pos in self.positions.values()}
+        for sym, bar in bars.items():
+            self._apply_funding(sym, now, bar["o"], at_open=True)
+        for pos in list(self.positions.values()):
+            bar = bars.get(pos.symbol)
+            if bar is not None:
+                self._update_protection(pos, self.contexts[pos.symbol], now - 1)
+                self._exit_px_gap(pos, bar)
+
+        # Decide every open before settling any symbol's intrabar path. Earlier
+        # opening fills may affect cash, but the current hour's range cannot.
+        if size_at_open:
+            self.update_sizing(open_marks, now)
+        for sym, bar in bars.items():
+            if sym not in held_at_open:
+                direction = self.contexts[sym].signal_b4(now - 1)
+                if direction:
+                    self._open_signal(sym, bar, direction, open_marks)
+
+        for sym, bar in bars.items():
+            self._apply_funding(sym, now, bar["o"], at_open=False)
+        for pos in list(self.positions.values()):
+            bar = bars.get(pos.symbol)
+            if bar is None:
+                continue
+            adverse, favorable = (bar["l"], bar["h"]) if pos.side == "long" else (bar["h"], bar["l"])
+            ordered = (favorable, adverse) if self.cfg.path == "favorable-first" else (adverse, favorable)
+            r_dist = R.r_distance(pos.entry, pos.initial_sl)
+            pos.mfe_r = max(pos.mfe_r, R.favorable_r(pos.side, pos.entry, favorable, r_dist))
+            if not any(self._try_exit_at(pos, price, bar["close_t"]) for price in ordered):
+                pos.hh_since_entry = max(pos.hh_since_entry, bar["h"])
+                pos.ll_since_entry = min(pos.ll_since_entry, bar["l"])
+
+        if self.cfg.b4_mo_roll:
+            for sym, bar in bars.items():
+                self._maybe_mo_roll(sym, bar, close_marks)
 
 
 # ---------------------------------------------------------------------------
@@ -1032,19 +1145,16 @@ def _run_e0_b4_backtest_body(
         b4.set_funding(funding or {})
 
     trade_opens = [t for t in opens if cfg.trade_from_ms is None or t >= cfg.trade_from_ms]
+    marks: dict[str, float] = {}
     for open_ms in trade_opens:
         bars = times[open_ms]
-        sample = next(iter(bars.values()))
-        close_ms = sample["close_t"]
-        marks = {s: bars[s]["c"] for s in bars}
-        b4.update_sizing(marks, open_ms)
-        for sym in symbols:
-            if sym not in bars:
-                continue
-            b4.step_hour(sym, bars[sym])
-            marks[sym] = bars[sym]["c"]
+        close_ms = next(iter(bars.values()))["close_t"]
+        # A missing bar keeps its last observed close; every present bar has an opening mark.
+        open_marks = {**marks, **{sym: bar["o"] for sym, bar in bars.items()}}
+        marks.update({sym: bar["c"] for sym, bar in bars.items()})
+        b4.step_portfolio_hour(bars, open_marks, marks)
         eq = b4.total_equity(marks)
-        gross_notional = sum(p.qty * marks[s] for s, p in b4.positions.items() if s in marks)
+        gross_notional = sum(p.qty * marks[p.symbol] for p in b4.positions.values() if p.symbol in marks)
         b4.equity_curve.append(
             {
                 "time": _ms_to_iso(close_ms),
@@ -1055,7 +1165,7 @@ def _run_e0_b4_backtest_body(
             }
         )
 
-    b4_res = _build_book_result(b4, cfg, last_marks)
+    b4_res = _build_book_result(b4, cfg, marks)
     combined = combine_book_results(e0_res, b4_res, cfg)
     pair = _pair_metrics(e0_res, b4_res)
     return TwoBookResult(
@@ -1308,6 +1418,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-dd-brake", action="store_true", help="Disable drawdown brake in compound mode")
     p.add_argument("--skim-step", type=float, default=None, help="Profit-skim step fraction (e.g. 0.50 for +50%% milestones)")
     p.add_argument("--skim-frac", type=float, default=None, help="Fraction of milestone gain skimmed to vault (default 0.30)")
+    p.add_argument("--b4-mo-roll", action="store_true", help="Enable B4 constant-leverage floating-profit rolling (+10%% move, +25%% isolated add-on, max 2 rolls)")
+    p.add_argument("--b4-roll-hm", action="store_true", help="Require prior locked SL profit to cover add-on risk when --b4-mo-roll is enabled")
     p.add_argument("--taker-fee", type=float, default=S.DEFAULT_TAKER_FEE, help="Per-fill taker fee (default 0.0004)")
     p.add_argument("--slippage", type=float, default=DEFAULT_SLIPPAGE, help="Adverse slippage per fill (e.g. 0.0002 for 2bp)")
     p.add_argument("--funding", action="store_true", help="Apply official fundingRate history")
@@ -1364,6 +1476,8 @@ def main(argv=None) -> int:
         end_open_ms=end_ms,
         sizing=sizing_cfg,
         b4_sizing=b4_sizing_cfg,
+        b4_mo_roll=bool(args.b4_mo_roll),
+        b4_roll_house_money=bool(args.b4_roll_hm),
     )
     result = run_e0_b4_backtest(k1, k4, funding=fr, config=cfg, symbol_specs=specs)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")

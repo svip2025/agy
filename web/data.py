@@ -27,10 +27,13 @@ SAFE_CONFIG_ENV_KEYS = (
     "TWOBOOK_SYMBOLS",
     "TWOBOOK_SIZING_PRESET",
     "TWOBOOK_B4_MO_ROLL",
+    "TWOBOOK_B4_ROLL_HM",
     "TWOBOOK_INIT_EQUITY_PER_BOOK",
     "TWOBOOK_POLL_SEC",
     "TWOBOOK_DRY_RUN",
     "TWOBOOK_PAPER",
+    "TWOBOOK_STRICT_BALANCE",
+    "TWOBOOK_NOTIFY_PAPER",
     "PAPER_SLIPPAGE",
     "PAPER_TAKER_FEE",
     "BYBIT_BASE",
@@ -38,7 +41,9 @@ SAFE_CONFIG_ENV_KEYS = (
     "BYBIT_SETTLE_COIN",
     "BYBIT_HEDGE_MODE",
     "BASE",
+    "BINANCE_MARKET_BASE",
     "BINANCE_SETTLE_COIN",
+    "BINANCE_HEDGE_MODE",
     "PAPER_WEIGHT_LIMIT_1M",
     "PAPER_WEIGHT_SOFT_1M",
 )
@@ -129,13 +134,21 @@ def _read_state_with_bak(path: str) -> tuple[dict[str, Any] | None, dict[str, An
 def _read_jsonl_tail(path: str, limit: int = 200) -> list[dict[str, Any]]:
     if not os.path.isfile(path):
         return []
-    rows: list[dict[str, Any]] = []
+    keep = max(1, int(limit))
+    # Bound memory strictly for long-running equity/trade jsonl files via tail seek.
+    max_bytes = min(12 * 1024 * 1024, max(256 * 1024, keep * 640))
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
+        st = os.stat(path)
+        with open(path, "rb") as f:
+            if st.st_size > max_bytes:
+                f.seek(st.st_size - max_bytes)
+                f.readline()  # align to next full line
+            raw_text = f.read().decode("utf-8", errors="replace")
     except OSError:
         return []
-    for raw in lines[-max(1, limit) :]:
+    lines = raw_text.splitlines()
+    rows: list[dict[str, Any]] = []
+    for raw in lines[-keep:]:
         raw = raw.strip()
         if not raw:
             continue
@@ -322,19 +335,37 @@ def _read_backoffs(runtime_dir: str, now_ts: float) -> list[dict[str, Any]]:
 
 def _read_notify_status(runtime_dir: str, config_dir: str) -> dict[str, Any]:
     webhook_path = os.path.join(config_dir, "webhook.json")
+    if not os.path.isfile(webhook_path) and os.path.basename(os.path.normpath(config_dir)) == "config":
+        legacy_hook = os.path.join(os.path.dirname(os.path.normpath(config_dir)), "webhook.json")
+        if os.path.isfile(legacy_hook):
+            webhook_path = legacy_hook
     configured = False
     if os.path.isfile(webhook_path):
         cfg, _ = _read_json_safe(webhook_path)
-        if isinstance(cfg, dict) and bool((cfg.get("url") or "").strip()):
-            configured = True
+        if isinstance(cfg, dict):
+            url = (cfg.get("url") or "").strip()
+            key = (cfg.get("key") or "").strip()
+            if url and key and not url.upper().startswith("PASTE_") and not key.upper().startswith("PASTE_"):
+                configured = True
     snap_path = os.path.join(runtime_dir, "notify_snapshot.json")
     snap, _ = _read_json_safe(snap_path)
     alerts = _read_jsonl_tail(os.path.join(runtime_dir, "notify_alerts.jsonl"), limit=50)
-    pending = [a for a in alerts if a.get("status") not in ("sent", "ok", "delivered")]
+    # Each instance retries a single batch. A later delivery or local audit
+    # resolves its earlier attempts without rewriting the historical log.
+    latest = {str(a.get("instance") or "default"): a for a in alerts}
+    pending = [
+        a
+        for a in latest.values()
+        if configured and a.get("webhook_ok") is not True
+        and a.get("status") not in ("sent", "ok", "delivered", "local_only")
+    ]
+    snap_time = None
+    if isinstance(snap, dict):
+        snap_time = snap.get("updated") or snap.get("time_beijing")
     return {
         "webhook_configured": configured,
         "snapshot_exists": isinstance(snap, dict),
-        "snapshot_time": snap.get("updated") if isinstance(snap, dict) else None,
+        "snapshot_time": snap_time,
         "recent_alerts_count": len(alerts),
         "pending_alerts_count": len(pending),
         "recent_alerts": alerts[-10:][::-1],
@@ -344,6 +375,10 @@ def _read_notify_status(runtime_dir: str, config_dir: str) -> dict[str, Any]:
 def _read_safe_config_summary(config_dir: str) -> dict[str, Any]:
     """Read non-secret config overview. Never reads or returns API keys/secrets/URLs."""
     env_path = os.path.join(config_dir, ".env")
+    if not os.path.isfile(env_path) and os.path.basename(os.path.normpath(config_dir)) == "config":
+        legacy_env = os.path.join(os.path.dirname(os.path.normpath(config_dir)), ".env")
+        if os.path.isfile(legacy_env):
+            env_path = legacy_env
     env_exists = os.path.isfile(env_path)
     safe_vars: dict[str, str] = {}
     key_flags = {

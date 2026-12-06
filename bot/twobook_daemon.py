@@ -27,6 +27,11 @@ import time
 import uuid
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 from bot import e0_b4 as EB
 from bot import exchange as EX
 from bot import rules as R
@@ -39,6 +44,14 @@ DEFAULT_EQUITY_SAMPLE_SEC = 300
 DEFAULT_INIT_EQUITY_PER_BOOK = 10_000.0
 B4_ENTRY_MAX_DELAY_MS = 15 * 60 * 1000  # refuse stale 4H signals > 15m after close
 DEFAULT_TAKER_FEE_EST = 0.0004
+
+
+class StateLockError(RuntimeError):
+    """Another TwoBookDaemon process already holds the state or exchange-account lock."""
+
+
+class PositionModeError(RuntimeError):
+    """The exchange did not confirm the requested position mode."""
 
 
 def _now_iso() -> str:
@@ -146,6 +159,8 @@ class TwoBookDaemon:
         b4_roll_add_frac: float = 0.25,
         b4_roll_max: int = 2,
         b4_roll_house_money: bool = False,
+        strict_balance: bool = False,
+        enable_notify: bool = False,
     ) -> None:
         self.adapter = adapter
         self.symbols = tuple(symbols)
@@ -181,9 +196,13 @@ class TwoBookDaemon:
         self.b4_roll_add_frac = float(b4_roll_add_frac)
         self.b4_roll_max = int(b4_roll_max)
         self.b4_roll_house_money = bool(b4_roll_house_money)
+        self.strict_balance = bool(strict_balance)
+        self.enable_notify = bool(enable_notify)
         self.started_at = time.time()
         self.tick_count = 0
         self._tick_close_attempts: set[tuple[str, str]] = set()
+        self._pending_alerts: list[dict[str, Any]] = []
+        self._lock_fds: list[int] = []
         self.last_error = ""
         self._stop = False
         self._filters_installed = False
@@ -193,6 +212,60 @@ class TwoBookDaemon:
         self._kline_pause_sec = 0.25
         self._state = self._load_or_init_state()
         self._flush_trade_outbox()
+
+    @property
+    def instance_id(self) -> str:
+        base = os.path.basename(self.state_path)
+        if base.endswith("_state.json"):
+            return base[: -len("_state.json")]
+        return "twobook"
+
+    def _lock_one_path(self, lock_path: str, label: str) -> None:
+        ensure_parent(lock_path)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.ftruncate(fd, 0)
+            os.write(fd, f"pid={os.getpid()} instance={self.instance_id} time={_now_iso()}\n".encode("utf-8"))
+        except OSError as ex:
+            os.close(fd)
+            raise StateLockError(
+                f"{label} lock already held ({lock_path}); another TwoBookDaemon is running"
+            ) from ex
+        self._lock_fds.append(fd)
+
+    def acquire_lock(self) -> None:
+        """Acquire non-blocking exclusive locks on state_path and (if live/demo) exchange account."""
+        if self._lock_fds:
+            return
+        self._lock_one_path(f"{self.state_path}.lock", f"state[{self.instance_id}]")
+        if not self.dry_run:
+            acct_fn = getattr(self.adapter, "account_identity", None)
+            acct_id = acct_fn() if callable(acct_fn) else ""
+            if acct_id:
+                acct_lock = os.path.join(
+                    os.path.dirname(os.path.abspath(self.state_path)),
+                    f"account_{acct_id}.lock",
+                )
+                try:
+                    self._lock_one_path(acct_lock, f"account[{acct_id}]")
+                except StateLockError:
+                    self.release_lock()
+                    raise
+
+    def release_lock(self) -> None:
+        while self._lock_fds:
+            fd = self._lock_fds.pop()
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     # -- logging & persistence --
 
@@ -406,34 +479,61 @@ class TwoBookDaemon:
 
     # -- bootstrap exchange filters & symbol modes --
 
+    def _ensure_symbol_setup(self, sym: str, leverage: int) -> dict:
+        result = self.adapter.ensure_symbol_setup(sym, leverage)
+        if not isinstance(result, dict) or result.get("mode_ok") is not True:
+            raise PositionModeError(f"{sym} position mode was not confirmed: {result}")
+        return result
+
     def bootstrap(self) -> None:
         if self._filters_installed:
             return
         filters = self.adapter.fetch_symbol_filters(self.symbols)
         EX.install_symbol_filters(filters)
-        self._filters_installed = True
         desc = ", ".join(
             f"{s}(tick={f.tick},step={f.step},w={f.compress_width})" for s, f in filters.items()
         )
         self.log(f"BOOTSTRAP exchange={self.adapter.exchange_name} dry_run={self.dry_run} filters=[{desc}]")
         if not self.dry_run:
             for sym in self.symbols:
-                res = self.adapter.ensure_symbol_setup(sym, R.FIXED_LEVERAGE)
+                res = self._ensure_symbol_setup(sym, R.FIXED_LEVERAGE)
                 self.log(f"SETUP {sym}: {res}")
             try:
                 bal = self.adapter.get_wallet_balance()
+                alloc_e0 = float(self._state["e0"]["wallet"])
+                alloc_b4 = float(self._state["b4"]["wallet"])
+                alloc_tot = alloc_e0 + alloc_b4
                 self.log(
                     f"ACCOUNT {bal['coin']} wallet={bal['wallet']:.2f} equity={bal['equity']:.2f} "
-                    f"(allocated virtual: E0={self._state['e0']['wallet']:.2f}, B4={self._state['b4']['wallet']:.2f})"
+                    f"(allocated virtual: E0={alloc_e0:.2f}, B4={alloc_b4:.2f})"
                 )
+                ex_name = str(getattr(self.adapter, "exchange_name", "")).lower()
+                if not ex_name.startswith("paper") and alloc_tot > 0 and float(bal["equity"]) < alloc_tot * 0.95:
+                    warn_msg = (
+                        f"ACCOUNT UNDERFUNDED: exchange {bal['coin']} equity={bal['equity']:.2f} "
+                        f"< allocated virtual={alloc_tot:.2f}"
+                    )
+                    self.log(f"WARN {warn_msg}")
+                    self._pending_alerts.append(
+                        {"kind": "account_underfunded", "coin": bal["coin"], "exchange_equity": bal["equity"], "virtual_total": alloc_tot}
+                    )
+                    if self.strict_balance:
+                        raise RuntimeError(warn_msg)
+            except RuntimeError as ex:
+                if self.strict_balance and "ACCOUNT UNDERFUNDED" in str(ex):
+                    raise
+                self.log(f"ACCOUNT wallet check warning: {ex}")
             except Exception as ex:
                 self.log(f"ACCOUNT wallet check warning: {ex}")
+        self._filters_installed = True
 
     def _market_pending(self, book_key: str, pos_key: str, kind: str | None = None) -> bool:
         return any(o["pos_key"] == pos_key and (kind is None or o["kind"] == kind)
                    for o in self._state[book_key].get("market_orders", {}).values())
 
     def _market_symbol_pending(self, sym: str) -> bool:
+        if any(p.get("awaiting_report") for p in self._state["e0"]["pending"].get(sym, {}).values()):
+            return True
         for key in ("e0", "b4"):
             book = self._state[key]
             if any(o["symbol"] == sym for o in book.get("market_orders", {}).values()):
@@ -441,7 +541,7 @@ class TwoBookDaemon:
             if any(o["symbol"] == sym for o in book.get("retired_stops", {}).values()):
                 return True
             if any((p.get("symbol") or k) == sym and
-                   (p.get("market_close_retry") or p.get("sl_resize_pending") or p.get("sl_replacement"))
+                   (p.get("market_close_retry") or p.get("sl_resize_pending") or p.get("sl_replacement") or p.get("sl_triggered_cid"))
                    for k, p in book["positions"].items()):
                 return True
         return False
@@ -475,15 +575,16 @@ class TwoBookDaemon:
         except Exception as ex:
             self.log(f"ERROR market submit outcome unknown {cid}: {ex}")
         else:
-            if not reply.get("ok"):
-                self.log(f"ERROR market submit {cid}: {reply}")
-                # Only explicit pre-execution refusals are terminal here. Transport/server
-                # errors and duplicate-client-ID replies can follow an accepted request.
-                error = reply.get("error")
-                code = error.get("retCode") if isinstance(error, dict) else None
-                if code in (10001, 10003, 10004, 10005, 110004, 110007, 110012, 110017):
-                    self._finish_market_order(book_key, order)
-                    return False
+            outcome = EX.order_submission_outcome(reply)
+            if outcome != "accepted":
+                self.log(f"ERROR market submit {cid} {outcome}: {reply}")
+            if outcome == "not_sent":
+                pending.pop(cid)
+                self._save()
+                return False
+            if outcome == "rejected":
+                self._finish_market_order(book_key, order)
+                return False
         return self._check_market_order(book_key, order, mark, attempts=5)
 
     def _finish_market_order(self, book_key: str, order: dict) -> None:
@@ -528,6 +629,12 @@ class TwoBookDaemon:
             self.log(f"ERROR unrelated order report for {cid}")
             return False
         status = info.get("status")
+        if order["kind"] == "e0_entry":
+            if not order.get("triggered") and self._has_trigger_evidence(info):
+                order["triggered"] = True
+                self._save()
+            if info.get("parent_only") and order.get("triggered") and status == "CANCELLED":
+                return False
         requested = float(order["qty"])
         applied = float(order["applied_qty"])
         tol = R.QTY_STEP.get(sym, 0.001) * 1e-7
@@ -559,7 +666,10 @@ class TwoBookDaemon:
                 return False
             total_fee = fee if fee is not None else order["applied_fee"] + delta * price * DEFAULT_TAKER_FEE_EST
             fee_delta = total_fee - order["applied_fee"]
-            apply = self._apply_market_close_fill if order["kind"] == "close" else self._apply_market_entry_fill
+            if order["kind"] == "e0_entry":
+                apply = self._apply_e0_entry_fill
+            else:
+                apply = self._apply_market_close_fill if order["kind"] == "close" else self._apply_market_entry_fill
             # The fill cursor and accounting are committed by the same statefile save
             # before protection is touched. Reload that checkpoint if application fails.
             order.update(applied_qty=qty, applied_value=value, applied_fee=total_fee,
@@ -625,7 +735,34 @@ class TwoBookDaemon:
                  f"exchange_side_qty={actual}")
         return False
 
+    def _submit_market_close(self, book_key: str, pos_key: str, pos: dict, mark: float, reason: str) -> bool:
+        if self._market_pending(book_key, pos_key, kind="close"):
+            return False
+        if ((pos.get("sl_cid") and pos["sl_cid"] == pos.get("sl_triggered_cid"))
+                or (pos.get("sl_replacement") or {}).get("triggered")):
+            return False
+        bs = self._state[book_key]
+        sym = str(pos.get("symbol") or pos_key)
+        bs["sl_seq"] = int(bs.get("sl_seq") or 0) + 1
+        cid = _cid(f"{bs['book']}X", sym, pos["side"], bs["sl_seq"], int(time.time()) % 100000)
+        return self._submit_market_order(book_key, {
+            "kind": "close", "cid": cid, "pos_key": pos_key, "symbol": sym,
+            "side": pos["side"], "qty": float(pos["qty"]), "reason": reason,
+        }, mark)
+
     # -- protective SL management (strict place-new-before-cancel-old) --
+
+    @staticmethod
+    def _has_trigger_evidence(info):
+        return (info.get("triggered") or info.get("status") in ("TRIGGERED", "FILLED")
+                or info.get("raw_status") in ("PartiallyFilled", "PARTIALLY_FILLED")
+                or (info.get("filled_qty") or 0) > 0)
+
+    def _observe_replacement(self, replacement, info):
+        # Once triggered, a stale parent report cannot restore this CID as protection.
+        if not replacement.get("triggered") and self._has_trigger_evidence(info):
+            replacement["triggered"] = True
+            self._save()
 
     def _arm_or_amend_sl(
         self,
@@ -643,28 +780,24 @@ class TwoBookDaemon:
         tranche = str(pos.get("tranche") or bs["book"])
         side = pos["side"]
         qty = float(pos["qty"])
-        # If mark already crossed new_sl, close immediately via market order
+        replacement = pos.get("sl_replacement")
+        # A triggered replacement may already be closing this lot. Resolve its
+        # child first, even if the market crosses the requested stop meanwhile.
         if R.sl_through_mark(side, new_sl, mark):
             self.log(f"{tranche} {sym} {side} SL_THROUGH_MARK sl={new_sl} mark={mark} -> MARKET CLOSE ({reason})")
             if self.dry_run:
                 self._finalize_closed_position(book_key, pos_key, mark, int(time.time() * 1000), f"dry_{reason}_market", 0.0)
                 return True
             retry = pos.get("market_close_retry")
-            if not retry or R.sl_is_tighter(side, new_sl, retry["sl"]):
+            if not retry or (not retry.get("force_market") and R.sl_is_tighter(side, new_sl, retry["sl"])):
                 pos["market_close_retry"] = {"sl": new_sl, "reason": reason}
                 self._save()
-            if self._market_pending(book_key, pos_key, kind="close"):
-                return False
-            bs["sl_seq"] = int(bs.get("sl_seq") or 0) + 1
-            cid = _cid(f"{bs['book']}X", sym, side, bs["sl_seq"], int(time.time()) % 100000)
-            order = {
-                "kind": "close", "cid": cid, "pos_key": pos_key, "symbol": sym,
-                "side": side, "qty": qty, "reason": pos["market_close_retry"]["reason"],
-            }
-            return self._submit_market_order(book_key, order, mark)
+            if not (replacement or {}).get("triggered"):
+                return self._submit_market_close(book_key, pos_key, pos, mark, pos["market_close_retry"]["reason"])
 
+        if pos.get("sl_cid") and pos["sl_cid"] == pos.get("sl_triggered_cid"):
+            return False
         old_sl = pos.get("sl")
-        replacement = pos.get("sl_replacement")
         if not replacement:
             bs["sl_seq"] = int(bs.get("sl_seq") or 0) + 1
             new_cid = _cid(f"{bs['book']}S", sym, side, bs["sl_seq"], int(round(new_sl * 100)))
@@ -677,42 +810,42 @@ class TwoBookDaemon:
                 return True
             pos["sl_replacement"] = replacement
             self._save()
-        cid = replacement["cid"]
-        if not replacement.get("accepted"):
-            # Reuse this persisted CID if interrupted between the POST and the state write.
-            placed = self.adapter.place_reduce_stop(sym, side, replacement["qty"], replacement["sl"], cid)
-            if placed.get("ok"):
-                replacement["order_id"] = placed.get("order_id")
-                replacement["accepted"] = True
-                self._save()
+            try:
+                placed = self.adapter.place_reduce_stop(sym, side, qty, new_sl, new_cid)
+            except Exception as ex:
+                self.log(f"ERROR stop submit {new_cid} outcome unknown: {ex}")
             else:
-                # A duplicate CID or a transport error can mean the first POST already landed.
-                prior = self.adapter.get_order_by_cid(sym, cid)
-                if prior.get("status") not in ("OPEN", "FILLED"):
-                    error = placed.get("error") or {}
-                    code = error.get("retCode") if isinstance(error, dict) else None
-                    if code is not None and code > 0 and code not in (10014, 110072):
-                        pos.pop("sl_replacement", None)
-                        self._save()
-                    self.log(f"{tranche} {sym} ERROR place_reduce_stop failed (keeping old SL {old_sl}): {placed}")
+                outcome = EX.order_submission_outcome(placed)
+                if outcome in ("not_sent", "rejected"):
+                    pos.pop("sl_replacement")
+                    self._save()
+                    self.log(f"{tranche} {sym} ERROR stop submit {new_cid} {outcome}; keeping old SL {old_sl}: {placed}")
                     return False
-                replacement.update(accepted=True, order_id=prior.get("order_id"))
-                self._save()
+                if outcome == "accepted":
+                    replacement.update(accepted=True, order_id=placed.get("order_id"))
+                    self._save()
+                else:
+                    self.log(f"{tranche} {sym} ERROR stop submit {new_cid} outcome unknown: {placed}")
 
+        # An existing intent (including legacy state) may already have reached
+        # the exchange. Reconcile it by CID even if the POST's reply was lost.
+        cid = replacement["cid"]
         # An acknowledgement alone cannot authorize removing the previous protection.
         info = self.adapter.get_order_by_cid(sym, cid)
         status = info.get("status")
         filled = float(info.get("filled_qty") or 0)
         accounted = pos.get("stop_fills", {}).get(cid, {}).get("qty", 0.0)
-        if filled > accounted + 1e-12 or (status == "FILLED" and not filled):
+        self._observe_replacement(replacement, info)
+        if not math.isclose(filled, accounted, rel_tol=0.0, abs_tol=1e-12) or (status == "FILLED" and not filled):
             self.log(f"{tranche} {sym} replacement SL {cid} has executions; awaiting fill reconciliation")
             return False
-        if status in ("CANCELLED", "FILLED"):
+        if (status in ("CANCELLED", "FILLED") and info.get("filled_qty") is not None
+                and not (info.get("parent_only") and replacement.get("triggered"))):
             pos.pop("sl_replacement", None)
             self._save()
             self.log(f"{tranche} {sym} replacement stop {cid} {status}; retaining old SL")
             return False
-        if status != "OPEN":
+        if status != "OPEN" or replacement.get("triggered") or info.get("working_stop") is False:
             self.log(f"{tranche} {sym} awaiting exchange confirmation for SL {cid}; retaining old SL")
             return False
         working_qty = float(info.get("qty") or replacement["qty"]) - filled
@@ -736,7 +869,7 @@ class TwoBookDaemon:
         else:
             pos["sl_resize_pending"] = True
         retry = pos.get("market_close_retry")
-        if (matches and retry and not R.sl_through_mark(side, pos["sl"], mark)
+        if (matches and retry and not retry.get("force_market") and not R.sl_through_mark(side, pos["sl"], mark)
                 and (pos["sl"] == retry["sl"] or R.sl_is_tighter(side, pos["sl"], retry["sl"]))):
             pos.pop("market_close_retry")
         self._save()
@@ -970,6 +1103,41 @@ class TwoBookDaemon:
             self._state = statefile.load_state(self.state_path, log=self.log)
             raise
 
+    def _get_stop_report(self, sym: str, cid: str, *, was_triggered: bool) -> dict:
+        try:
+            info = self.adapter.get_order_by_cid(sym, cid)
+        except Exception as ex:
+            self.log(f"WARN stop lookup {cid}: {ex}")
+            info = {"status": "UNKNOWN"}
+        if info.get("symbol") not in (None, "", sym) or info.get("client_order_id") not in (None, "", cid):
+            self.log(f"ERROR unrelated stop report for {cid}")
+            info = {"status": "UNKNOWN"}
+        status, qty = info.get("status"), info.get("filled_qty")
+        if was_triggered and not qty and (status in ("OPEN", "NOT_FOUND", "UNKNOWN") or info.get("parent_only")):
+            info = {"status": "TRIGGERED", "triggered": True}
+            status, qty = "TRIGGERED", None
+        value, avg = info.get("filled_value"), info.get("avg_price")
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            info = {**info, "filled_value": None}
+        unpriced = (qty or 0) > 0 and not (info.get("filled_value") or (math.isfinite(avg or 0) and (avg or 0) > 0))
+        missing_qty = (qty is None and (info.get("triggered") or status in ("TRIGGERED", "FILLED", "CANCELLED"))
+                       or status == "FILLED" and qty == 0)
+        if not (unpriced or missing_qty):
+            return info
+        # A parent trigger price cannot price a fill. Read the exact order's executions.
+        lookup = getattr(self.adapter, "get_market_executions", None)
+        try:
+            fills = lookup(sym, cid) if lookup else {}
+        except Exception as ex:
+            self.log(f"WARN stop execution lookup {cid}: {ex}")
+            fills = {}
+        if (fills and fills.get("client_order_id") == cid and fills.get("symbol") == sym
+                and (fills.get("filled_qty") or 0) > 0 and (fills.get("avg_price") or 0) > 0):
+            # A partial trade list alone cannot establish that the order is terminal.
+            same_qty = qty is not None and math.isclose(qty, fills["filled_qty"], rel_tol=1e-12)
+            return {**fills, "status": status if same_qty else "TRIGGERED", "triggered": True}
+        return {"status": "UNKNOWN", "triggered": bool(self._has_trigger_evidence(info))}
+
     def _reconcile_stop_fills(self, marks: dict) -> dict:
         """Settle executions on old and replacement stops before applying later market fills."""
         reports = {}
@@ -981,10 +1149,177 @@ class TwoBookDaemon:
                 for cid in filter(None, cids):
                     if pos_key not in positions:
                         break
-                    info = self.adapter.get_order_by_cid(sym, cid)
+                    replacement = pos.get("sl_replacement") or {}
+                    was_triggered = pos.get("sl_triggered_cid") == cid
+                    info = self._get_stop_report(sym, cid, was_triggered=was_triggered or
+                                                 (cid == replacement.get("cid") and replacement.get("triggered", False)))
+                    terminal = False
+                    if cid == pos.get("sl_cid"):
+                        qty = info.get("filled_qty")
+                        status = info.get("status")
+                        terminal = (qty is not None and (status == "CANCELLED" or status == "FILLED" and qty > 0)
+                                    and not (was_triggered and info.get("parent_only"))
+                                    and qty >= pos.get("stop_fills", {}).get(cid, {}).get("qty", 0))
+                        if was_triggered and not terminal and status in ("OPEN", "NOT_FOUND", "CANCELLED"):
+                            info = {**info, "status": "TRIGGERED"}
+                        if not was_triggered and not terminal and self._has_trigger_evidence(info):
+                            pos["sl_triggered_cid"] = cid
+                            self._save()
+                    elif cid == replacement.get("cid"):
+                        self._observe_replacement(replacement, info)
                     reports[cid] = info
                     self._settle_stop_report(book_key, pos_key, cid, info, marks.get(sym))
+                    if cid == pos.get("sl_triggered_cid") and terminal and pos_key in positions:
+                        pos.pop("sl_triggered_cid")
+                        self._save()
         return reports
+
+    def _cancel_e0_pending(self, sym, side, pend):
+        """Remove a stale entry only after its CID confirms a terminal zero fill."""
+        sides = self._state["e0"]["pending"][sym]
+        if self.dry_run:
+            del sides[side]
+            self._save()
+            return
+        if not pend.get("cancel_requested"):
+            pend.update(cancel_requested=True, awaiting_report=True)
+            self._save()
+        try:
+            cancelled = self.adapter.cancel_order(sym, order_id=pend.get("order_id"), client_order_id=pend["cid"])
+            if cancelled.get("triggered") and not pend.get("triggered"):
+                pend["triggered"] = True
+                self._save()
+            info = self.adapter.get_order_by_cid(sym, pend["cid"])
+        except Exception as ex:
+            self.log(f"WARN E0 awaiting cancellation {pend['cid']}: {ex}")
+            return
+        if (info.get("client_order_id") not in (None, "", pend["cid"])
+                or info.get("symbol") not in (None, "", sym)):
+            return
+        if (info.get("status") == "CANCELLED" and info.get("filled_qty") == 0
+                and not (info.get("parent_only") and pend.get("triggered"))):
+            del sides[side]
+        else:
+            # Keep a fill observed during the cancellation race across a restart.
+            if (info.get("filled_qty") or 0) > 0 and (info.get("avg_price") or 0) > 0:
+                pend["execution_report"] = info
+            if self._has_trigger_evidence(info):
+                pend["triggered"] = True
+        self._save()
+
+    def _reconcile_e0_pending(self) -> None:
+        """Transfer executed OCOs to cumulative fill tracking before side effects."""
+        book = self._state["e0"]
+        for sym, sides in book["pending"].items():
+            reports = {}
+            candidates = []
+            for side, pend in list(sides.items()):
+                try:
+                    info = pend.get("execution_report") or self.adapter.get_order_by_cid(sym, pend["cid"])
+                except Exception as ex:
+                    self.log(f"WARN E0 pending lookup {pend['cid']}: {ex}")
+                    info = {"status": "UNKNOWN"}
+                status = info.get("status")
+                qty = info.get("filled_qty")
+                if (info.get("client_order_id") not in (None, "", pend["cid"])
+                        or info.get("symbol") not in (None, "", sym)):
+                    info, status, qty = {"status": "UNKNOWN"}, "UNKNOWN", None
+                if not pend.get("triggered") and self._has_trigger_evidence(info):
+                    pend["triggered"] = True
+                    self._save()
+                if info.get("parent_only") and pend.get("triggered") and status == "CANCELLED":
+                    info, status, qty = {"status": "UNKNOWN", "triggered": True}, "UNKNOWN", None
+                if (status == "CANCELLED" and qty == 0
+                        or status == "NOT_FOUND" and not (pend.get("triggered") or pend.get("awaiting_report"))):
+                    del sides[side]
+                    self._save()
+                    continue
+                # Backfill missing terminal quantities or prices using trades for this CID.
+                if (status in ("FILLED", "CANCELLED") or pend.get("triggered")) and (
+                        qty is None or ((qty or 0) > 0 and not info.get("avg_price"))):
+                    lookup = getattr(self.adapter, "get_market_executions", None)
+                    try:
+                        fills = lookup(sym, pend["cid"]) if lookup else {}
+                    except Exception as ex:
+                        self.log(f"WARN E0 execution lookup {pend['cid']}: {ex}")
+                        fills = {}
+                    if fills and fills.get("client_order_id") == pend["cid"] and fills.get("symbol") == sym:
+                        info = {**fills, "status": status if qty == fills.get("filled_qty") else "UNKNOWN"}
+                        qty = info.get("filled_qty")
+                reports[side] = info
+                if (math.isfinite(qty or 0) and 0 < (qty or 0) <= pend["qty"] + 1e-12
+                        and math.isfinite(info.get("avg_price") or 0) and (info.get("avg_price") or 0) > 0):
+                    candidates.append(side)
+                    if not pend.get("execution_report"):
+                        pend["execution_report"] = info
+                        self._save()
+                if status == "OPEN" and pend.get("cancel_requested") and not pend.get("triggered"):
+                    self._cancel_e0_pending(sym, side, pend)
+                    if side not in sides:
+                        continue
+                    if pend.get("execution_report"):
+                        reports[side] = pend["execution_report"]
+                        candidates.append(side)
+                waiting = status != "OPEN" or bool(pend.get("triggered") or pend.get("cancel_requested"))
+                if bool(pend.get("awaiting_report")) != waiting:
+                    pend["awaiting_report"] = waiting
+                    self._save()
+            if not candidates:
+                continue
+
+            primary = min(candidates, key=lambda side: (reports[side].get("updated_ms") or math.inf, side))
+            if sym in book["positions"] and book["positions"][sym].get("entry_cid") != sides[primary]["cid"]:
+                primary = None
+            pending = book.setdefault("market_orders", {})
+            for side, pend in sides.items():
+                cid = pend["cid"]
+                secondary = side != primary
+                pend.pop("execution_report", None)
+                pending[cid] = {
+                    **pend, "kind": "e0_entry", "symbol": sym, "side": side,
+                    "pos_key": f"{sym}#OCO_{side}" if secondary else sym, "secondary": secondary,
+                    "initial_report": reports[side], "applied_qty": 0.0, "applied_value": 0.0, "applied_fee": 0.0,
+                }
+            book["pending"][sym] = {}
+            self._save()
+
+    def _apply_e0_entry_fill(self, book_key, order, qty, price, fee, mark):
+        book = self._state[book_key]
+        sym, side, pos_key = order["symbol"], order["side"], order["pos_key"]
+        pos = book["positions"].get(pos_key)
+        if pos and pos.get("entry_cid") != order["cid"]:
+            raise ValueError(f"E0 execution conflicts with existing lot {pos_key}")
+        if pos:
+            pos["entry"] = (pos["qty"] * pos["entry"] + qty * price) / (pos["qty"] + qty)
+            pos["qty"] += qty
+            pos["entry_fee"] += fee
+            pos["hh_since_entry"] = max(pos["hh_since_entry"], price)
+            pos["ll_since_entry"] = min(pos["ll_since_entry"], price)
+            capped_sl = EB.apply_sl_cap(sym, side, pos["entry"], pos["struct_sl"])
+            if capped_sl is not None:
+                pos["initial_sl"] = capped_sl
+                if R.sl_is_tighter(side, capped_sl, pos["sl"]):
+                    pos["sl"] = capped_sl
+        else:
+            sl = EB.apply_sl_cap(sym, side, price, float(order["struct_sl"])) or order["sl"]
+            pos = {
+                "symbol": sym, "side": side, "entry": price, "qty": qty, "entry_fee": fee,
+                "entry_cid": order["cid"], "leverage": int(order.get("leverage") or R.FIXED_LEVERAGE),
+                "sl": float(sl), "initial_sl": float(sl), "struct_sl": float(order["struct_sl"]),
+                "opened_ms": order["fill_ms"], "hh_since_entry": price, "ll_since_entry": price,
+                "sl_cid": None, "sl_order_id": None, "trail_stage": "initial",
+            }
+            book["positions"][pos_key] = pos
+            if order["secondary"]:
+                pos.update(tranche="E0_OCO", trail_stage="oco_whipsaw",
+                           market_close_retry={"reason": "oco_whipsaw", "force_market": True})
+                self._pending_alerts.append({"kind": "oco_whipsaw", "symbol": sym, "side": side, "qty": qty, "entry_px": price})
+        book["wallet"] -= fee
+        book["fees_paid"] += fee
+        if not order["secondary"]:
+            pos["sl_resize_pending"] = True
+        self._save()
+        self.log(f"E0 FILL {pos_key} {side} qty={qty} price={price}")
 
     def reconcile(self, marks: dict[str, float]) -> None:
         self._flush_trade_outbox()
@@ -992,63 +1327,8 @@ class TwoBookDaemon:
             return
         now_ms = int(time.time() * 1000)
 
-        # 1. Reconcile E0 pending OCO entry orders
         e0_s = self._state["e0"]
-        for sym in list(e0_s["pending"].keys()):
-            sides = dict(e0_s["pending"].get(sym) or {})
-            if not sides:
-                continue
-            filled_side = None
-            filled_info = None
-            for side, pend in list(sides.items()):
-                info = self.adapter.get_order_by_cid(sym, pend["cid"])
-                st = info.get("status")
-                if st == "FILLED":
-                    filled_side = side
-                    filled_info = info
-                    break
-                if st in ("CANCELLED", "NOT_FOUND"):
-                    self.log(f"E0 pending {sym} {side} cid={pend['cid']} became {st}; removing")
-                    sides.pop(side, None)
-                    e0_s["pending"][sym] = sides
-                    self._save()
-            if filled_side and filled_info:
-                pend = sides[filled_side]
-                # Cancel opposite OCO side immediately
-                for opp_side, opp in sides.items():
-                    if opp_side != filled_side:
-                        self.adapter.cancel_order(sym, order_id=opp.get("order_id"), client_order_id=opp.get("cid"))
-                        self.log(f"E0 OCO cancelled opposite {sym} {opp_side} cid={opp.get('cid')}")
-                e0_s["pending"][sym] = {}
-                fill_px = float(filled_info.get("avg_price") or pend["trigger"])
-                qty = float(filled_info.get("filled_qty") or pend["qty"])
-                fee = float(filled_info.get("fee") or (qty * fill_px * DEFAULT_TAKER_FEE_EST))
-                sl = EB.apply_sl_cap(sym, filled_side, fill_px, float(pend["struct_sl"])) or float(pend["sl"])
-                e0_s["wallet"] = float(e0_s["wallet"]) - fee
-                e0_s["fees_paid"] = float(e0_s["fees_paid"]) + fee
-                pos = {
-                    "symbol": sym,
-                    "side": filled_side,
-                    "entry": fill_px,
-                    "qty": qty,
-                    "leverage": int(pend.get("leverage") or R.FIXED_LEVERAGE),
-                    "sl": float(sl),
-                    "initial_sl": float(sl),
-                    "struct_sl": float(pend["struct_sl"]),
-                    "opened_ms": int(filled_info.get("updated_ms") or now_ms),
-                    "entry_fee": fee,
-                    "hh_since_entry": fill_px,
-                    "ll_since_entry": fill_px,
-                    "sl_cid": None,
-                    "sl_order_id": None,
-                    "trail_stage": "initial",
-                }
-                e0_s["positions"][sym] = pos
-                self._save()
-                self.log(f"E0 FILLED {sym} {filled_side} px={fill_px} qty={qty} initial_sl={sl}")
-                mark = marks.get(sym, fill_px)
-                self._arm_or_amend_sl("e0", sym, pos, float(sl), mark, "initial")
-
+        self._reconcile_e0_pending()
         reports = self._reconcile_stop_fills(marks)
         pending_closes = set()
         for book_key in ("e0", "b4"):
@@ -1060,7 +1340,36 @@ class TwoBookDaemon:
                 if order_mark is None:
                     self.log(f"WARN market order {order['cid']} skipped: missing mark for {order['symbol']}")
                     continue
+                if order["kind"] == "e0_entry":
+                    first = order.pop("initial_report", None)
+                    if first and self._apply_market_report(book_key, order, first, order_mark):
+                        continue
+                    if order["secondary"] and not order.get("triggered"):
+                        # An acknowledged cancellation may race a triggered child. Keep its
+                        # CID until the confirmed cumulative execution has been accounted.
+                        try:
+                            self.adapter.cancel_order(order["symbol"], order_id=order.get("order_id"),
+                                                      client_order_id=order["cid"])
+                        except Exception as ex:
+                            self.log(f"WARN E0 cancel {order['cid']}: {ex}")
                 self._check_market_order(book_key, order, order_mark)
+
+        # Protect all confirmed core entries after checkpointing both sides of each OCO.
+        for sym, pos in list(e0_s["positions"].items()):
+            if pos.get("sl_resize_pending") and not pos.get("sl_replacement") and not pos.get("tranche"):
+                self._arm_or_amend_sl("e0", sym, pos, pos["sl"], marks.get(sym, pos["entry"]), pos["trail_stage"])
+
+        # Secondary OCO lots must exit at market irrespective of price. Older
+        # state can retain only the lot key after a stop displaced the exit.
+        for pos_key, pos in list(e0_s["positions"].items()):
+            sym = pos.get("symbol") or pos_key
+            if pos.get("tranche") != "E0_OCO" and pos_key != f"{sym}#OCO_{pos['side']}":
+                continue
+            if not (pos.get("market_close_retry") or {}).get("force_market"):
+                pos["market_close_retry"] = {"reason": "oco_whipsaw", "force_market": True}
+                self._save()
+            if ("e0", pos_key) not in pending_closes:
+                self._submit_market_close("e0", pos_key, pos, marks.get(sym, float(pos["entry"])), "oco_whipsaw")
 
         # 2. Fetch current exchange positions once for sanity / orphan checks
         ex_pos_qty: dict[tuple[str, str], float] = {}
@@ -1084,6 +1393,10 @@ class TwoBookDaemon:
                 retry = pos.get("market_close_retry")
                 closing = self._market_pending(book_key, pos_key, kind="close")
                 working_sl_crossed = R.sl_through_mark(side, float(pos["sl"]), mark)
+                if retry and retry.get("force_market"):
+                    if not working_sl_crossed and (pos.get("sl_replacement") or pos.get("sl_resize_pending")):
+                        self._arm_or_amend_sl(book_key, pos_key, pos, float(pos["sl"]), mark, "resize_sl")
+                    continue
                 if pos.get("sl_replacement") or (pos.get("sl_resize_pending") and not working_sl_crossed):
                     self._arm_or_amend_sl(book_key, pos_key, pos, float(pos["sl"]), mark, "resize_sl")
                     # A delayed replacement must not swallow a tighter exit signal.
@@ -1101,11 +1414,24 @@ class TwoBookDaemon:
                 if sl_cid:
                     info = reports.get(sl_cid)
                     if info is None:
-                        info = self.adapter.get_order_by_cid(sym, sl_cid)
-                    if info.get("status") in ("OPEN", "FILLED"):
-                        # New fills are settled by CID in _reconcile_stop_fills.
+                        try:
+                            info = self.adapter.get_order_by_cid(sym, sl_cid)
+                        except Exception as ex:
+                            self.log(f"WARN {tranche} {sym} SL lookup {sl_cid} failed: {ex}")
+                            info = {"status": "UNKNOWN"}
+                    if info.get("status") in ("OPEN", "TRIGGERED", "FILLED", "UNKNOWN"):
+                        # New fills are settled by CID in _reconcile_stop_fills; UNKNOWN waits for recovery.
                         continue
-                if ex_pos_qty.get((sym, side), 0.0) <= 0.0:
+                step = R.QTY_STEP.get(sym, 0.001)
+                other_virt_qty = sum(
+                    float(op["qty"])
+                    for bk in ("e0", "b4")
+                    for pk, op in self._state[bk]["positions"].items()
+                    if not (bk == book_key and pk == pos_key)
+                    and str(op.get("symbol") or pk) == sym
+                    and op["side"] == side
+                )
+                if ex_pos_qty.get((sym, side), 0.0) <= other_virt_qty + step * 0.5:
                     if pos.get("entry_cid") or self._market_pending(book_key, pos_key):
                         self.log(f"ERROR {tranche} {sym} exchange flat; awaiting attributable exit")
                         continue
@@ -1127,6 +1453,9 @@ class TwoBookDaemon:
             step = R.QTY_STEP.get(key[0], 0.001)
             if abs(vq - eq) > step * 1.5:
                 self.log(f"WARN RECONCILE MISMATCH {key[0]} {key[1]}: virtual={vq:.6f} exchange={eq:.6f}")
+                self._pending_alerts.append(
+                    {"kind": "reconcile_mismatch", "symbol": key[0], "side": key[1], "virtual_qty": round(vq, 6), "exchange_qty": round(eq, 6)}
+                )
 
     # -- E0 bar processing --
 
@@ -1174,12 +1503,9 @@ class TwoBookDaemon:
                 else:
                     self._save()
                 # Ensure no stale pending orders while in position
-                if e0_s["pending"].get(sym):
-                    for s_side, pend in list(e0_s["pending"][sym].items()):
-                        if not self.dry_run:
-                            self.adapter.cancel_order(sym, order_id=pend.get("order_id"), client_order_id=pend.get("cid"))
-                    e0_s["pending"][sym] = {}
-                    self._save()
+                for side, pend in list((e0_s["pending"].get(sym) or {}).items()):
+                    if not pend.get("awaiting_report"):
+                        self._cancel_e0_pending(sym, side, pend)
                 continue
 
             if self._market_symbol_pending(sym):
@@ -1192,25 +1518,26 @@ class TwoBookDaemon:
                 else None
             )
             wanted_sides = (det or {}).get("sides") or {}
-            existing = dict(e0_s["pending"].get(sym) or {})
-            kept: dict[str, dict[str, Any]] = {}
+            existing = e0_s["pending"].setdefault(sym, {})
+            plan_ids = {side: f"{sym}_{side}_{plan['kind']}_{int(round(float(plan['trigger']) * 1000))}"
+                        for side, plan in wanted_sides.items()}
+            for side, prev in list(existing.items()):
+                if side not in plan_ids or prev.get("plan_id") != plan_ids[side]:
+                    self._cancel_e0_pending(sym, side, prev)
+            if any(p.get("awaiting_report") for p in existing.values()):
+                continue
 
             for side, plan in wanted_sides.items():
-                trig = float(plan["trigger"])
-                pid = f"{sym}_{side}_{plan['kind']}_{int(round(trig * 1000))}"
-                prev = existing.get(side)
-                if prev and prev.get("plan_id") == pid:
-                    kept[side] = prev
+                if side in existing:
                     continue
+                trig = float(plan["trigger"])
+                pid = plan_ids[side]
                 if side == "short" and mark <= trig:
                     self.log(f"E0 NO_CHASE {sym} short mark={mark} <= trig={trig}")
                     continue
                 if side == "long" and mark >= trig:
                     self.log(f"E0 NO_CHASE {sym} long mark={mark} >= trig={trig}")
                     continue
-                # Cancel old different order on same side before placing replacement
-                if prev and not self.dry_run:
-                    self.adapter.cancel_order(sym, order_id=prev.get("order_id"), client_order_id=prev.get("cid"))
                 qty = float(plan["qty"])
                 lev = sizer.effective_leverage(qty * trig, usable_equity=dec.usable_equity)
                 cid = _cid("E0E", sym, side, int(round(trig * 100)), close_1h_ms // 1000)
@@ -1218,7 +1545,7 @@ class TwoBookDaemon:
                     self.log(
                         f"[DRY] E0 ARM {sym} {side} trig={trig} sl={plan['sl']} qty={qty} lev={lev}x cid={cid}"
                     )
-                    kept[side] = {
+                    existing[side] = {
                         "plan_id": pid,
                         "cid": cid,
                         "order_id": "dry",
@@ -1230,10 +1557,10 @@ class TwoBookDaemon:
                         "created_ms": close_1h_ms,
                     }
                     continue
-                self.adapter.ensure_symbol_setup(sym, lev)
+                self._ensure_symbol_setup(sym, lev)
                 res = self.adapter.place_stop_entry(sym, side, qty, trig, cid)
                 if res.get("ok"):
-                    kept[side] = {
+                    existing[side] = {
                         "plan_id": pid,
                         "cid": res.get("client_order_id") or cid,
                         "order_id": res.get("order_id") or "",
@@ -1249,14 +1576,6 @@ class TwoBookDaemon:
                     )
                 else:
                     self.log(f"E0 ERROR place_stop_entry {sym} {side}: {res}")
-
-            # Cancel orphaned pending sides no longer in wanted_sides
-            for side, prev in existing.items():
-                if side not in kept:
-                    if not self.dry_run:
-                        self.adapter.cancel_order(sym, order_id=prev.get("order_id"), client_order_id=prev.get("cid"))
-                    self.log(f"E0 ORPHAN_CANCEL {sym} {side} cid={prev.get('cid')}")
-            e0_s["pending"][sym] = kept
 
         e0_s["last_1h_close_ms"] = close_1h_ms
         self._save()
@@ -1383,7 +1702,7 @@ class TwoBookDaemon:
             )
             return
 
-        self.adapter.ensure_symbol_setup(sym, lev)
+        self._ensure_symbol_setup(sym, lev)
         self._submit_market_order("b4", {
             "kind": "roll", "cid": cid, "symbol": sym, "side": side, "qty": qty,
             "pos_key": pos_key, "leverage": lev, "opened_ms": now_ms, "roll_index": next_idx,
@@ -1498,7 +1817,7 @@ class TwoBookDaemon:
                         )
                         continue
                     eq_before = max(1.0, float(b4_s["wallet"]) + _book_unrealized(b4_s["positions"], marks))
-                    self.adapter.ensure_symbol_setup(sym, lev)
+                    self._ensure_symbol_setup(sym, lev)
                     self._submit_market_order("b4", {
                         "kind": "entry", "cid": cid, "symbol": sym, "side": side, "qty": qty,
                         "pos_key": sym, "leverage": lev, "opened_ms": now_ms, "equity_before": eq_before,
@@ -1516,10 +1835,13 @@ class TwoBookDaemon:
     def tick(self) -> None:
         self.tick_count += 1
         self._tick_close_attempts.clear()
-        self.bootstrap()
         if self.adapter.backoff_remaining() > 0:
             self.log(f"BACKOFF active ({self.adapter.backoff_remaining():.1f}s remaining); skipping tick")
             return
+        if not self._filters_installed:
+            self.bootstrap()
+            if self.adapter.backoff_remaining() > 0:
+                return
         marks: dict[str, float] = {}
         for sym in self.symbols:
             marks[sym] = self.adapter.get_mark_price(sym)
@@ -1539,6 +1861,7 @@ class TwoBookDaemon:
         if min_last_1h > 0 and now_ms < (min_last_1h + EB.HOUR_MS + self._kline_stagger_ms):
             self.last_error = ""
             self._write_heartbeat(marks)
+            self._emit_notifications()
             return
 
         # Fetch full 1H history for the first symbol directly (reused below; saves 1 redundant kline call)
@@ -1554,6 +1877,17 @@ class TwoBookDaemon:
                 if self._kline_pause_sec > 0:
                     time.sleep(self._kline_pause_sec)
                 k1_by_sym[sym] = self.adapter.get_klines(sym, "1h", limit=100)
+            if any(not k1_by_sym.get(s) for s in self.symbols):
+                self._write_heartbeat(marks)
+                self._emit_notifications()
+                return
+            common_1h_close = min(int(k1_by_sym[s][-1]["close_t"]) for s in self.symbols)
+            if common_1h_close <= last_e0_1h and common_1h_close <= last_b4_1h:
+                self.last_error = ""
+                self._write_heartbeat(marks)
+                self._emit_notifications()
+                return
+            latest_1h_close = common_1h_close
             k4_by_sym: dict[str, list[dict[str, Any]]] = {}
             for sym in self.symbols:
                 if self._kline_pause_sec > 0:
@@ -1575,8 +1909,33 @@ class TwoBookDaemon:
 
         self.last_error = ""
         self._write_heartbeat(marks)
+        self._emit_notifications()
+
+    def _emit_notifications(self) -> None:
+        alerts = list(self._pending_alerts)
+        self._pending_alerts.clear()
+        if not self.enable_notify:
+            return
+        try:
+            from bot import notify as N
+
+            N.after_twobook_tick(
+                self._state,
+                instance_id=self.instance_id,
+                runtime_dir=os.path.dirname(os.path.abspath(self.state_path)),
+                extra_events=alerts,
+            )
+        except Exception as ex:
+            self.log(f"WARN notify failed: {ex}")
 
     def run_forever(self) -> None:
+        self.acquire_lock()
+        try:
+            self._run_forever_locked()
+        finally:
+            self.release_lock()
+
+    def _run_forever_locked(self) -> None:
         def _handle(sig, _frame):
             self.log(f"SIGNAL {sig} received; shutting down cleanly")
             self._stop = True
@@ -1602,6 +1961,8 @@ class TwoBookDaemon:
             except Exception as ex:
                 self.last_error = f"{type(ex).__name__}: {ex}"
                 self.log(f"TICK ERROR: {self.last_error}")
+                if isinstance(ex, PositionModeError) and not self._filters_installed:
+                    raise
             for _ in range(self.poll_sec):
                 if self._stop:
                     break
@@ -1707,7 +2068,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable/disable house-money guard (prior D1CH SL locked profit covers add-on SL) when --b4-mo-roll is enabled; overrides TWOBOOK_B4_ROLL_HM",
     )
     p.add_argument("--once", action="store_true", help="Run a single reconciliation + bar evaluation tick and exit")
-    p.add_argument("--dry-run", action="store_true", help="Read live market data and log actions without placing orders")
+    p.add_argument("--dry-run", action="store_true", help="Read market data without placing orders (default runtime tag: dryrun)")
     p.add_argument("--status", action="store_true", help="Print current heartbeat/state summary and exit")
     p.add_argument("--compare", action="store_true", help="Compare all running twobook instances side-by-side and exit")
     p.add_argument("--poll-sec", type=int, default=None, help="Poll interval seconds (default 15)")
@@ -1719,15 +2080,17 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if args.compare:
         return _print_compare(RUNTIME_DIR)
-    paths = _runtime_paths(args.tag)
+    env = EX.load_dotenv(args.env_file)
+    dry_run = bool(args.dry_run) or str(env.get("TWOBOOK_DRY_RUN") or "0").lower() in ("1", "true", "yes")
+    paths = _runtime_paths(args.tag or ("dryrun" if dry_run else None))
     state_path = args.state_path or paths["state"]
     hb_path = paths["heartbeat"]
     if args.status:
         return _print_status(state_path, hb_path)
 
-    env = EX.load_dotenv(args.env_file)
     paper_mode = bool(args.paper) or str(env.get("TWOBOOK_PAPER") or "0").lower() in ("1", "true", "yes")
-    adapter = EX.build_adapter(env, paper=paper_mode, ledger_path=paths["ledger"])
+    EX.validate_trade_target(env, paper=paper_mode, dry_run=dry_run)
+    adapter = EX.build_adapter(env, paper=paper_mode, dry_run=dry_run, ledger_path=paths["ledger"])
     raw_syms = env.get("TWOBOOK_SYMBOLS") or ""
     symbols = tuple(s.strip().upper() for s in raw_syms.split(",") if s.strip()) or _default_symbols_for_exchange(
         adapter.exchange_name
@@ -1735,9 +2098,11 @@ def main(argv=None) -> int:
     preset = args.sizing_preset or env.get("TWOBOOK_SIZING_PRESET") or "aggressive_v2"
     init_eq = float(args.init_equity if args.init_equity is not None else (env.get("TWOBOOK_INIT_EQUITY_PER_BOOK") or DEFAULT_INIT_EQUITY_PER_BOOK))
     poll_sec = args.poll_sec or int(env.get("TWOBOOK_POLL_SEC") or DEFAULT_POLL_SEC)
-    dry_run = bool(args.dry_run) or str(env.get("TWOBOOK_DRY_RUN") or "0").lower() in ("1", "true", "yes")
     env_mo_roll = str(env.get("TWOBOOK_B4_MO_ROLL") or "0").lower() in ("1", "true", "yes")
     env_roll_hm = str(env.get("TWOBOOK_B4_ROLL_HM") or "0").lower() in ("1", "true", "yes")
+    strict_bal = str(env.get("TWOBOOK_STRICT_BALANCE") or "0").lower() in ("1", "true", "yes")
+    notify_paper = str(env.get("TWOBOOK_NOTIFY_PAPER") or "0").lower() in ("1", "true", "yes")
+    enable_notify = (not dry_run) and ((not paper_mode) or notify_paper)
     b4_mo_roll = env_mo_roll if args.b4_mo_roll is None else bool(args.b4_mo_roll)
     b4_roll_hm = env_roll_hm if args.b4_roll_hm is None else bool(args.b4_roll_hm)
 
@@ -1756,9 +2121,15 @@ def main(argv=None) -> int:
         poll_sec=poll_sec,
         b4_mo_roll=b4_mo_roll,
         b4_roll_house_money=b4_roll_hm,
+        strict_balance=strict_bal,
+        enable_notify=enable_notify,
     )
     if args.once:
-        daemon.tick()
+        daemon.acquire_lock()
+        try:
+            daemon.tick()
+        finally:
+            daemon.release_lock()
         return 0
     daemon.run_forever()
     return 0

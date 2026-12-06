@@ -1,0 +1,28 @@
+# Example systemd unit for the read-only AGY Web Monitor.
+# Copy to /etc/systemd/system/agy-web.service:
+#   sudo systemctl enable --now agy-web.service
+
+[Unit]
+Description=AGY Quant Read-Only Web Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=debian
+WorkingDirectory=/home/debian/bot/agy
+Environment=PYTHONUNBUFFERED=1
+Environment=WEB_HOST=127.0.0.1
+Environment=WEB_PORT=8765
+# Set WEB_AUTH_TOKEN in /home/debian/bot/agy/config/web.env if exposing beyond 127.0.0.1
+EnvironmentFile=-/home/debian/bot/agy/config/web.env
+ExecStart=/home/debian/bot/agy/scripts/start_web.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

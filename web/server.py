@@ -1,6 +1,8 @@
 """Zero-dependency HTTP + SSE server for the read-only agy dashboard."""
 from __future__ import annotations
 
+import base64
+import hmac
 import json
 import mimetypes
 import os
@@ -15,6 +17,16 @@ from bot.paths import CONFIG_DIR, DATA_DIR, DOCS_DIR, RUNTIME_DIR
 from web import data as D
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+CSP_POLICY = (
+    "default-src 'self'; "
+    "img-src 'self' data:; "
+    "style-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; "
+    "connect-src 'self'; "
+    "font-src 'self' data:; "
+    "manifest-src 'self'; "
+    "frame-ancestors 'none'"
+)
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -32,6 +44,7 @@ class DashboardServer(ThreadingHTTPServer):
         docs_dir: str = DOCS_DIR,
         static_dir: str = STATIC_DIR,
         hide_backtests: bool | None = None,
+        auth_token: str | None = None,
     ) -> None:
         self.runtime_dir = runtime_dir
         self.config_dir = config_dir
@@ -39,6 +52,8 @@ class DashboardServer(ThreadingHTTPServer):
         self.docs_dir = docs_dir
         self.static_dir = static_dir
         self.hide_backtests = hide_backtests
+        resolved_tok = os.environ.get("WEB_AUTH_TOKEN", "") if auth_token is None else auth_token
+        self.auth_token = resolved_tok.strip()
         self.stop_event = threading.Event()
         self.sse_sem = threading.BoundedSemaphore(self.MAX_SSE_CLIENTS)
         super().__init__(server_address, DashboardHandler)
@@ -64,7 +79,37 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CSP_POLICY)
         self.send_header("Cache-Control", "no-store")
+
+    def _check_authorized(self) -> bool:
+        expected = getattr(self.server, "auth_token", "")
+        if not expected:
+            return True
+        hdr = (self.headers.get("Authorization") or "").strip()
+        candidate = ""
+        if hdr.lower().startswith("bearer "):
+            candidate = hdr[7:].strip()
+        elif hdr.lower().startswith("basic "):
+            try:
+                decoded = base64.b64decode(hdr[6:].strip()).decode("utf-8", errors="strict")
+                if ":" in decoded:
+                    _, candidate = decoded.split(":", 1)
+                else:
+                    candidate = decoded
+            except Exception:
+                candidate = ""
+        if candidate and hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8")):
+            return True
+        body = json.dumps({"error": "Unauthorized"}, ensure_ascii=False).encode("utf-8")
+        self.send_response(HTTPStatus.UNAUTHORIZED)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header('WWW-Authenticate', 'Basic realm="AGY Monitor"')
+        self._send_security_headers()
+        self.end_headers()
+        self.wfile.write(body)
+        return False
 
     def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -82,6 +127,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CSP_POLICY)
         self.send_header("Cache-Control", "public, max-age=60" if cache else "no-store")
         self.end_headers()
         self.wfile.write(body)
@@ -105,6 +151,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._reject_mutation()
 
     def do_GET(self) -> None:
+        if not self._check_authorized():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
@@ -354,6 +402,7 @@ def create_server(
     data_dir: str = DATA_DIR,
     docs_dir: str = DOCS_DIR,
     hide_backtests: bool | None = None,
+    auth_token: str | None = None,
 ) -> DashboardServer:
     return DashboardServer(
         (host, port),
@@ -362,4 +411,5 @@ def create_server(
         data_dir=data_dir,
         docs_dir=docs_dir,
         hide_backtests=hide_backtests,
+        auth_token=auth_token,
     )

@@ -72,7 +72,14 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _shutdown)
 
     url = f"http://{args.host}:{args.port}"
-    print(f"[agy-web] Read-only dashboard listening on {url}", flush=True)
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not server.auth_token:
+        print(
+            f"[agy-web] WARNING: Binding to non-loopback host '{args.host}' without WEB_AUTH_TOKEN! "
+            "Set WEB_AUTH_TOKEN or use SSH port-forwarding.",
+            file=sys.stderr,
+            flush=True,
+        )
+    print(f"[agy-web] Read-only dashboard listening on {url} (auth={'on' if server.auth_token else 'off'})", flush=True)
     print(f"[agy-web] runtime={args.runtime_dir} | backtest_data={args.data_dir}", flush=True)
     try:
         server.serve_forever(poll_interval=0.5)

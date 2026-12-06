@@ -1,0 +1,27 @@
+# Example systemd template unit for AGY TwoBook forward-testing instances.
+# Copy to /etc/systemd/system/agy-twobook@.service and pass per-instance args via EnvironmentFile / drop-in:
+#   sudo systemctl enable --now agy-twobook@demo.service
+#   sudo systemctl enable --now agy-twobook@paper7base.service
+
+[Unit]
+Description=AGY Quant E0+B4 TwoBook Daemon (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=debian
+WorkingDirectory=/home/debian/bot/agy
+Environment=PYTHONUNBUFFERED=1
+# Optional per-instance override file (e.g. EXTRA_ARGS="--paper --sizing-preset aggressive --tag paper7base")
+EnvironmentFile=-/home/debian/bot/agy/config/instance-%i.env
+ExecStart=/bin/bash -lc 'exec /home/debian/bot/agy/scripts/start_twobook.sh ${EXTRA_ARGS:---sizing-preset aggressive_v2 --b4-mo-roll}'
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

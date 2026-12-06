@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -154,6 +155,55 @@ class TestB4Rules(unittest.TestCase):
         # At bound: long allowed again.
         book._open_signal("ETHUSDC", {"t": bound, "o": 100.0}, 1)
         self.assertIn("ETHUSDC", book.positions)
+
+
+class TestB4OpeningEquity(unittest.TestCase):
+    ETH = "ETHUSDC"
+    BTC = "BTCUSDC"
+
+    def replay(self, eth_bars, *, btc_hour=1, reverse=False, funding=None, sizing=None):
+        symbols = (self.BTC, self.ETH) if reverse else (self.ETH, self.BTC)
+        cfg = TB.TwoBookConfig(symbols=symbols, starting_equity_per_book=10_000, slot_usdc=1000,
+                               taker_fee=0.0004, use_funding=bool(funding), b4_sizing=sizing)
+        k1 = {self.ETH: make_1h_rows_from_prices(0, eth_bars),
+              self.BTC: make_1h_rows_from_prices(btc_hour * H, [(50_000, 50_010, 49_990, 50_000, 1)])}
+        with patch.object(EB.B4MarketContext, "signal_b4", return_value=1):
+            result = TB.run_e0_b4_backtest(k1, {}, funding=funding, config=cfg).b4
+        btc = next(pos for pos in result.open_positions if pos["symbol"] == self.BTC)
+        return result, btc
+
+    def test_all_opening_decisions_precede_other_symbols_intrabar_exits(self):
+        first = (100, 101, 99, 100, 1)
+        # Both paths open at 110. Only the second goes on to hit the ETH stop.
+        for later in ((110, 150, 109, 145, 1), (110, 111, 93, 94, 1)):
+            for reverse in (False, True):
+                with self.subTest(later=later, reverse=reverse):
+                    book, btc = self.replay([first, later], reverse=reverse)
+                    self.assertEqual(len(book.trades), int(later[2] == 93))
+                    # Before BTC pays its fee, the ETH long has a 1,000 open profit and a 4 entry fee.
+                    self.assertEqual(btc["core_init_lev"], round(10_000 / 10_996, 6))
+
+    def test_compound_slot_is_independent_of_future_close(self):
+        config = TB.SZ.preset_config("balanced", use_brake=False, skim_step=0)
+        first = (100, 100, 100, 100, 1)
+        _, lower = self.replay([first, (110, 140, 98, 98, 1)], sizing=config)
+        _, higher = self.replay([first, (110, 140, 98, 140, 1)], sizing=config)
+        self.assertEqual((lower["qty"], lower["core_init_lev"]), (higher["qty"], higher["core_init_lev"]))
+
+    def test_missing_bar_uses_latest_known_price_for_open_and_final_equity(self):
+        result, btc = self.replay([(100, 101, 99, 100, 1), (110, 111, 107, 108, 1)], btc_hour=2)
+        self.assertEqual(btc["core_init_lev"], round(10_000 / 10_796, 6))
+        self.assertAlmostEqual(result.ending_equity, result.equity_curve[-1]["equity"])
+        self.assertAlmostEqual(result.ending_equity, 10_792)
+
+    def test_only_funding_settled_at_open_counts_toward_new_core(self):
+        bars = [(100, 101, 99, 100, 1), (110, 111, 109, 110, 1)]
+        for offset, opening_equity in ((0, 10_886), (5, 10_996)):
+            with self.subTest(offset=offset):
+                funding = {self.ETH: [{"fundingTime": H + offset, "fundingRate": 0.01, "markPrice": 110}]}
+                result, btc = self.replay(bars, funding=funding)
+                self.assertEqual(btc["core_init_lev"], round(10_000 / opening_equity, 6))
+                self.assertAlmostEqual(result.funding, -110)
 
 
 class TestTwoBookIntegration(unittest.TestCase):

@@ -316,6 +316,56 @@ class MarketFillTests(unittest.TestCase):
         self.assertEqual(self.book["wallet"], 9_992)
         self.assertEqual(self.adapter.calls_to("cancel_order"), [])
 
+    def test_active_stop_waits_through_stale_parent_and_flat_position_after_restart(self):
+        old = self.seed_short()["sl_cid"]
+        self.adapter.set_position(0)
+        self.adapter.reports[old] = [{"status": "UNKNOWN", "triggered": True}]
+        self.daemon.reconcile(self.adapter.marks)
+        self.restart()
+        for stale in ({"status": "NOT_FOUND"}, {"status": "CANCELLED", "filled_qty": 0, "parent_only": True}):
+            self.adapter.reports[old] = [stale]
+            self.daemon.reconcile(self.adapter.marks)
+            self.assertEqual(self.book["positions"][SYMBOL]["sl_cid"], old)
+            self.assertTrue(self.daemon._market_symbol_pending(SYMBOL))
+            self.assertFalse(self.cross_stop())
+        self.assertFalse(self.adapter.calls_to("close_position_market"))
+        self.assertFalse(self.adapter.calls_to("cancel_order"))
+        self.assertEqual(self.book["trade_count"], 0)
+        self.adapter.reports[old] = [report("FILLED", 0.4, 53_000, 4)]
+        self.daemon.reconcile(self.adapter.marks)
+        self.assertEqual(self.book["positions"], {})
+        self.assertAlmostEqual(self.book["wallet"], 10_000 - 8 - 1_200 - 4)
+
+    def test_unpriced_stop_uses_only_its_own_executions(self):
+        old = self.seed_short()["sl_cid"]
+        self.adapter.reports[old] = [report("FILLED", 0.4, 0, None)]
+        self.adapter.set_position(0)
+        fills = dict(report("UNKNOWN", 0.4, 52_600, 2), symbol=SYMBOL)
+        miss = dict(fills, client_order_id="other")
+        match = dict(fills, client_order_id=old)
+        with patch.object(self.adapter, "get_market_executions", create=True, side_effect=[miss, match]) as lookup:
+            self.daemon.reconcile(self.adapter.marks)
+            self.assertEqual(self.book["positions"][SYMBOL]["qty"], 0.4)
+            self.assertEqual(self.book["trade_count"], 0)
+            self.daemon.reconcile(self.adapter.marks)
+            self.assertEqual(lookup.call_args.args, (SYMBOL, old))
+        self.assertFalse(self.book["positions"])
+        self.assertEqual(self.book["trade_count"], 1)
+        self.assertAlmostEqual(self.book["wallet"], 10_000 - 8 - 1_040 - 2)
+
+    def test_triggered_active_stop_rearms_after_child_confirms_zero_fill(self):
+        pos = self.seed_short()
+        old = pos["sl_cid"]
+        self.adapter.reports[old] = [{"status": "TRIGGERED", "filled_qty": None}]
+        self.daemon.reconcile(self.adapter.marks)
+        self.assertEqual(pos["sl_triggered_cid"], old)
+        self.adapter.reports[old] = [report("CANCELLED", 0)]
+        self.daemon.reconcile(self.adapter.marks)
+        self.assertNotIn("sl_triggered_cid", pos)
+        self.assertNotEqual(pos["sl_cid"], old)
+        self.assertEqual(self.adapter.orders[pos["sl_cid"]]["qty"], 0.4)
+        self.assertEqual(self.book["trade_count"], 0)
+
     def test_unknown_close_is_not_reissued_and_finishes_on_late_report(self):
         original = self.seed_short()["sl_cid"]
         self.adapter.next_reports = [report("NOT_FOUND")]

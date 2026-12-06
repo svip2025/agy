@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -33,6 +34,43 @@ DEFAULT_COMPRESS_WIDTH_BY_BASE = {
     "BTC": 0.0090,
     "ETH": 0.0130,
 }
+
+# Explicit order validation, permissions, balance and risk-limit refusals.
+# A generic HTTP error, timeout or duplicate client ID cannot prove non-execution.
+_BYBIT_ORDER_REJECTIONS = {
+    10001, 10002, 10003, 10004, 10005, 10010, 110003, 110004, 110006,
+    110007, 110009, 110012, 110017, 110020, 110021, 110023, 110032, 110092,
+    110093, 110094,
+}
+_BINANCE_ORDER_REJECTIONS = {
+    -1013, -1015, -1021, -1022, -1100, -1101, -1102, -1103, -1104, -1105,
+    -1106, -1109, -1110, -1111, -1114, -1115, -1116, -1117, -1118, -1121,
+    -1122, -1128, -1130, -1136, -2014, -2015, -2018, -2019, -2021, -2022,
+    -2027, -4003, -4004, -4005, -4013, -4014, -4023, -4061, -4062, -4118,
+    -4131, -4142, -4164,
+}
+
+
+def order_submission_outcome(reply: dict[str, Any]) -> str:
+    """Classify a placement response without making any assumption about fills."""
+    if not isinstance(reply, dict):
+        return "unknown"
+    if reply.get("ok"):
+        return "accepted"
+    error = reply.get("error")
+    if not isinstance(error, dict):
+        return "unknown"
+    http_status = error.get("ERR")
+    if error.get("request_sent") is False or http_status in ("BACKOFF", "CONFIG"):
+        return "not_sent"
+    code = error.get("retCode")
+    if isinstance(code, int) and code in _BYBIT_ORDER_REJECTIONS:
+        return "rejected"
+    body = error.get("body")
+    code = body.get("code") if isinstance(body, dict) else None
+    if http_status in (400, 401, 403) and isinstance(code, int) and code in _BINANCE_ORDER_REJECTIONS:
+        return "rejected"
+    return "unknown"
 
 
 @dataclass(frozen=True)
@@ -129,6 +167,9 @@ class BybitAdapter:
     _INTERVAL_MAP = {"1h": "60", "4h": "240", "1d": "D"}
     _BENIGN_MODE_CODES = {110025}      # Position mode is not modified
     _BENIGN_LEV_CODES = {110043}       # Set leverage not modified
+    _BENIGN_ISO_CODES = {110026}       # Cross/isolated margin mode is not modified
+    _UTA_FORBIDDEN_ISO_CODES = {100028} # Unified account uses account-level margin mode
+    _UTA_MARGIN_RETRY_SEC = 60
     _NOT_FOUND_CANCEL_CODES = {110001} # Order does not exist / already closed
 
     def __init__(
@@ -156,9 +197,17 @@ class BybitAdapter:
         self._backoff_reason = ""
         self._rl_max_retries = 3
         self._rl_sleep_fn = time.sleep
+        self._uta_margin_result: dict[str, Any] | None = None
+        self._uta_margin_retry_at = 0.0
         host = (urllib.parse.urlparse(self.trade_base).hostname or "bybit").lower()
         self._backoff_path = backoff_path or os.path.join(RUNTIME_DIR, f"backoff.{host}.json")
         self._load_backoff()
+
+    def account_identity(self) -> str:
+        if not self.api_key:
+            return ""
+        digest = hashlib.sha256(f"bybit|{self.trade_base}|{self.api_key}".encode("utf-8")).hexdigest()[:16]
+        return f"bybit_{digest}"
 
     # -- rate-limit backoff & time sync --
 
@@ -216,7 +265,8 @@ class BybitAdapter:
         _rl_attempt: int = 0,
     ) -> dict[str, Any]:
         if signed and self.backoff_remaining() > 0:
-            return {"retCode": -429, "retMsg": f"local backoff {self.backoff_remaining():.1f}s: {self._backoff_reason}"}
+            return {"retCode": -429, "retMsg": f"local backoff {self.backoff_remaining():.1f}s: {self._backoff_reason}",
+                    "request_sent": False}
 
         base = self.market_base if (use_market_host and not signed) else self.trade_base
         headers = {"User-Agent": UA}
@@ -237,7 +287,7 @@ class BybitAdapter:
 
         if signed:
             if not self.api_key or not self.api_secret:
-                return {"retCode": -401, "retMsg": "missing BYBIT_DEMO_API_KEY/SECRET"}
+                return {"retCode": -401, "retMsg": "missing BYBIT_DEMO_API_KEY/SECRET", "request_sent": False}
             self.sync_server_time()
             ts = str(int(time.time() * 1000.0 + self._offset_ms))
             rw = str(RECV_WINDOW_MS)
@@ -395,7 +445,41 @@ class BybitAdapter:
                     return {"coin": target, "wallet": wb, "equity": eq, "available": avail}
         return {"coin": target, "wallet": 0.0, "equity": 0.0, "available": 0.0}
 
-    def ensure_symbol_setup(self, sym: str, leverage: int, hedge_mode: bool | None = None) -> dict[str, Any]:
+    def _ensure_isolated_margin(self, sym: str, leverage: str) -> dict[str, Any]:
+        # A 100028 identifies the account type, regardless of whether switching
+        # the account-wide mode succeeds. Classic accounts still set each symbol.
+        if self._uta_margin_result is None:
+            symbol_reply = self._request(
+                "POST",
+                "/v5/position/switch-isolated",
+                {"category": self.category, "symbol": sym, "tradeMode": 1,
+                 "buyLeverage": leverage, "sellLeverage": leverage},
+            )
+            code = symbol_reply.get("retCode")
+            if code in (0, *self._BENIGN_ISO_CODES):
+                return {"margin_mode": "ISOLATED"}
+            if code not in self._UTA_FORBIDDEN_ISO_CODES:
+                return {"margin_warn": symbol_reply}
+        elif "margin_mode" in self._uta_margin_result or time.monotonic() < self._uta_margin_retry_at:
+            return self._uta_margin_result
+
+        account_reply = self._request(
+            "POST", "/v5/account/set-margin-mode", {"setMarginMode": "ISOLATED_MARGIN"},
+        )
+        if account_reply.get("retCode") == 0 and not (account_reply.get("result") or {}).get("reasons"):
+            self._uta_margin_result = {"margin_mode": "ISOLATED_UTA"}
+        else:
+            self._uta_margin_result = {"margin_warn": account_reply}
+            self._uta_margin_retry_at = time.monotonic() + self._UTA_MARGIN_RETRY_SEC
+        return self._uta_margin_result
+
+    def ensure_symbol_setup(
+        self,
+        sym: str,
+        leverage: int,
+        hedge_mode: bool | None = None,
+        isolate_margin: bool = True,
+    ) -> dict[str, Any]:
         hm = self.hedge_mode if hedge_mode is None else bool(hedge_mode)
         out: dict[str, Any] = {"symbol": sym}
         mode_val = 3 if hm else 0
@@ -405,10 +489,11 @@ class BybitAdapter:
             {"category": self.category, "symbol": sym, "mode": mode_val},
         )
         if rm.get("retCode") not in (0, *self._BENIGN_MODE_CODES):
-            out["mode_err"] = rm
-        else:
-            out["mode"] = mode_val
+            return {**out, "mode_ok": False, "mode_err": rm}
+        out.update(mode_ok=True, mode=mode_val)
         lev_s = str(int(leverage))
+        if isolate_margin:
+            out.update(self._ensure_isolated_margin(sym, lev_s))
         rl = self._request(
             "POST",
             "/v5/position/set-leverage",
@@ -466,8 +551,15 @@ class BybitAdapter:
         return list(merged.values())
 
     def get_order_by_cid(self, sym: str, client_order_id: str) -> dict[str, Any]:
-        """Look up order status across realtime (Order + StopOrder) and order history."""
+        """Look up order status across realtime (Order + StopOrder) and order history.
+
+        Returns status='UNKNOWN' if any underlying query fails with a transport/HTTP/rate-limit
+        error and the order was not positively located, so transient outages are never
+        mistaken for status='NOT_FOUND'.
+        """
         cid = str(client_order_id)[:36]
+        any_error = False
+        last_err: Any = None
         for filt in ("StopOrder", "Order"):
             r = self._request(
                 "GET",
@@ -479,6 +571,9 @@ class BybitAdapter:
                 for row in lst:
                     if row.get("orderLinkId") == cid and row.get("symbol") == sym:
                         return self._normalize_order(row, self.settle_coin)
+            else:
+                any_error = True
+                last_err = r
         for filt in ("Order", "StopOrder"):
             rh = self._request(
                 "GET",
@@ -490,6 +585,11 @@ class BybitAdapter:
                 for row in lst:
                     if row.get("orderLinkId") == cid and row.get("symbol") == sym:
                         return self._normalize_order(row, self.settle_coin)
+            else:
+                any_error = True
+                last_err = rh
+        if any_error:
+            return {"status": "UNKNOWN", "client_order_id": cid, "error": last_err}
         return {"status": "NOT_FOUND", "client_order_id": cid}
 
     def get_market_executions(self, sym: str, client_order_id: str) -> dict[str, Any]:
@@ -567,7 +667,9 @@ class BybitAdapter:
     @staticmethod
     def _normalize_order(o: dict[str, Any], settle_coin: str = "USDT") -> dict[str, Any]:
         raw_st = str(o.get("orderStatus") or "")
-        if raw_st in ("New", "Untriggered", "PartiallyFilled", "Triggered"):
+        if raw_st == "Triggered" or (raw_st == "PartiallyFilled" and float(o.get("triggerPrice") or 0) > 0):
+            st = "TRIGGERED"
+        elif raw_st in ("New", "Untriggered", "PartiallyFilled"):
             st = "OPEN"
         elif raw_st == "Filled":
             st = "FILLED"
@@ -594,6 +696,7 @@ class BybitAdapter:
             "fee": BybitAdapter._fee_amount(fee),
             "trigger_price": float(o.get("triggerPrice") or 0.0),
             "reduce_only": bool(o.get("reduceOnly")),
+            "working_stop": raw_st == "Untriggered" and float(o.get("triggerPrice") or 0) > 0,
             "updated_ms": int(o.get("updatedTime") or 0),
         }
 
@@ -607,7 +710,7 @@ class BybitAdapter:
         trigger_px: float,
         client_order_id: str,
     ) -> dict[str, Any]:
-        """Place conditional breakout entry STOP_MARKET (LastPrice trigger)."""
+        """Place conditional breakout entry STOP_MARKET (MarkPrice trigger)."""
         side = "Buy" if pos_side == "long" else "Sell"
         tdir = 1 if pos_side == "long" else 2  # 1=rise to trigger, 2=fall to trigger
         body = {
@@ -618,7 +721,7 @@ class BybitAdapter:
             "qty": R.fmt_qty(qty, sym),
             "triggerPrice": R.fmt_price(trigger_px, sym),
             "triggerDirection": tdir,
-            "triggerBy": "LastPrice",
+            "triggerBy": "MarkPrice",
             "reduceOnly": False,
             "positionIdx": self.position_idx(pos_side),
             "orderLinkId": str(client_order_id)[:36],
@@ -733,23 +836,79 @@ class BybitAdapter:
 # ---------------------------------------------------------------------------
 
 class BinanceAdapter:
-    """Binance Futures adapter wrapping bot.engine + official fapi public market klines."""
+    """Binance USDⓈ-M Futures adapter (Hedge Mode + Isolated Margin + official fapi market data)."""
 
     exchange_name = "binance"
     MARKET_BASE = "https://fapi.binance.com"
+    _NOT_FOUND_CODES = {-2013}
+    _BENIGN_CANCEL_CODES = {-2011, -2013}
 
-    def __init__(self, *, settle_coin: str = "USDC") -> None:
+    def __init__(
+        self,
+        api_key: str | None = None,
+        api_secret: str | None = None,
+        *,
+        trade_base: str | None = None,
+        market_base: str | None = None,
+        settle_coin: str = "USDC",
+        hedge_mode: bool = True,
+        public_only: bool = False,
+        backoff_path: str | None = None,
+    ) -> None:
+        self.settle_coin = settle_coin.upper()
+        self.hedge_mode = bool(hedge_mode)
+        self.market_base = (market_base or self.MARKET_BASE).rstrip("/")
+        if public_only:
+            # The signing engine holds process-global keys. A public adapter must
+            # neither modify those keys nor use a later trading adapter's keys.
+            self.E = None
+            self.trade_base = (trade_base or "https://demo-fapi.binance.com").rstrip("/")
+            self.api_key = self.api_secret = ""
+            return
         from bot import engine as E
 
         self.E = E
-        self.settle_coin = settle_coin.upper()
+        self.E.configure_trade_base((trade_base or self.E.BASE).rstrip("/"), backoff_path)
+        if api_key is not None:
+            self.E.KEY = str(api_key).strip()
+        if api_secret is not None:
+            self.E.SEC = str(api_secret).strip()
+        self.trade_base = str(self.E.BASE or "https://demo-fapi.binance.com").rstrip("/")
+        self.api_key = str(self.E.KEY or "")
+        self.api_secret = str(self.E.SEC or "")
+
+    def account_identity(self) -> str:
+        if self.E is None:
+            return ""
+        key = self.api_key or str(self.E.KEY or "")
+        if not key:
+            return ""
+        base = self.trade_base or str(self.E.BASE or "")
+        digest = hashlib.sha256(f"binance|{base}|{key}".encode("utf-8")).hexdigest()[:16]
+        return f"binance_{digest}"
+
+    def position_idx(self, pos_side: str) -> int:
+        if not self.hedge_mode:
+            return 0
+        return 1 if pos_side == "long" else 2
+
+    def position_side_str(self, pos_side: str) -> str | None:
+        if not self.hedge_mode:
+            return None
+        return "LONG" if pos_side == "long" else "SHORT"
 
     def backoff_remaining(self) -> float:
-        return self.E.backoff_remaining()
+        return self.E.backoff_remaining() if self.E is not None else 0.0
+
+    @property
+    def _trade_engine(self):
+        if self.E is None:
+            raise RuntimeError("Public-data Binance adapter has no trading credentials")
+        return self.E
 
     def _public_get(self, path: str, params: dict[str, Any]) -> Any:
         qs = urllib.parse.urlencode(params)
-        req = urllib.request.Request(f"{self.MARKET_BASE}{path}?{qs}", headers={"User-Agent": UA})
+        req = urllib.request.Request(f"{self.market_base}{path}?{qs}", headers={"User-Agent": UA})
         raw, _ = _urlopen_deadline(req)
         return json.loads(raw)
 
@@ -813,108 +972,330 @@ class BinanceAdapter:
 
     def get_wallet_balance(self, coin: str | None = None) -> dict[str, Any]:
         target = (coin or self.settle_coin).upper()
-        bal = self.E.balances()
-        if isinstance(bal, list):
-            for b in bal:
-                if str(b.get("asset", "")).upper() == target:
-                    wb = float(b.get("balance") or 0.0)
-                    avail = float(b.get("availableBalance") or wb)
-                    return {"coin": target, "wallet": wb, "equity": wb + float(b.get("crossUnPnl") or 0.0), "available": avail}
+        acct = self._trade_engine.account()
+        if isinstance(acct, dict) and not acct.get("ERR") and isinstance(acct.get("assets"), list):
+            for a in acct["assets"]:
+                if str(a.get("asset", "")).upper() == target:
+                    wb = float(a.get("walletBalance") or 0.0)
+                    eq = float(a.get("marginBalance") or (wb + float(a.get("unrealizedProfit") or 0.0)))
+                    avail = float(a.get("availableBalance") or wb)
+                    return {"coin": target, "wallet": wb, "equity": eq, "available": avail}
+        bal = self._trade_engine.balances()
+        for b in bal:
+            if str(b.get("asset", "")).upper() == target:
+                wb = float(b.get("balance") or 0.0)
+                avail = float(b.get("availableBalance") or wb)
+                return {"coin": target, "wallet": wb, "equity": wb + float(b.get("crossUnPnl") or 0.0), "available": avail}
         return {"coin": target, "wallet": 0.0, "equity": 0.0, "available": 0.0}
 
-    def ensure_symbol_setup(self, sym: str, leverage: int, hedge_mode: bool | None = None) -> dict[str, Any]:
-        return {"symbol": sym, "res": self.E.set_isolated_leverage(sym, int(leverage))}
+    def ensure_symbol_setup(
+        self,
+        sym: str,
+        leverage: int,
+        hedge_mode: bool | None = None,
+        isolate_margin: bool = True,
+    ) -> dict[str, Any]:
+        hm = self.hedge_mode if hedge_mode is None else bool(hedge_mode)
+        res = self._trade_engine.set_isolated_leverage(sym, int(leverage), hedge_mode=hm, isolate_margin=isolate_margin)
+        return {"symbol": sym, "hedge_mode": hm, "mode_ok": res.get("mode_ok") is True, "res": res}
 
     def get_positions(self, symbols: tuple[str, ...] | list[str] | None = None) -> list[dict[str, Any]]:
         wanted = set(symbols) if symbols else None
         out = []
-        for p in self.E.positions():
+        for p in self._trade_engine.positions():
             sym = str(p.get("symbol") or "")
             if wanted is not None and sym not in wanted:
                 continue
             amt = float(p.get("positionAmt") or 0.0)
             if amt == 0.0:
                 continue
+            ps = str(p.get("positionSide") or "BOTH").upper()
+            if ps == "LONG":
+                side = "long"
+                pidx = 1
+            elif ps == "SHORT":
+                side = "short"
+                pidx = 2
+            else:
+                side = "long" if amt > 0 else "short"
+                pidx = 0
             out.append(
                 {
                     "symbol": sym,
-                    "side": "long" if amt > 0 else "short",
+                    "side": side,
                     "qty": abs(amt),
                     "entry": float(p.get("entryPrice") or 0.0),
                     "mark": float(p.get("markPrice") or 0.0),
                     "unrealized": float(p.get("unRealizedProfit") or 0.0),
                     "leverage": int(float(p.get("leverage") or 1)),
-                    "position_idx": 0,
+                    "position_idx": pidx,
                 }
             )
         return out
 
     def get_open_orders(self, sym: str) -> list[dict[str, Any]]:
-        res = self.E.open_algos(sym)
-        return res if isinstance(res, list) else []
+        algos = self._trade_engine.open_algos(sym)
+        if isinstance(algos, dict) and algos.get("ERR"):
+            raise RuntimeError(f"Binance openAlgoOrders failed ({sym}): {algos}")
+        regs = self._trade_engine.open_orders(sym)
+        if isinstance(regs, dict) and regs.get("ERR"):
+            raise RuntimeError(f"Binance openOrders failed ({sym}): {regs}")
+        out: list[dict[str, Any]] = []
+        if isinstance(algos, list):
+            out.extend(algos)
+        if isinstance(regs, list):
+            out.extend(regs)
+        return out
+
+    @classmethod
+    def _classify_err(cls, resp: Any) -> str:
+        """Return 'ok', 'not_found', or 'error' for a bot.engine response."""
+        if not isinstance(resp, dict):
+            return "error"
+        err = resp.get("ERR")
+        if not err:
+            return "ok"
+        if err in ("NET", "BACKOFF", "CONFIG"):
+            return "error"
+        body = resp.get("body")
+        code = body.get("code") if isinstance(body, dict) else None
+        if code in cls._NOT_FOUND_CODES:
+            return "not_found"
+        return "error"
+
+    @staticmethod
+    def _normalize_regular_order(ro: dict[str, Any], cid_fallback: str = "") -> dict[str, Any]:
+        raw = str(ro.get("status") or "").upper()
+        if raw in ("NEW", "PARTIALLY_FILLED"):
+            st = "OPEN"
+        elif raw == "FILLED":
+            st = "FILLED"
+        elif raw in ("CANCELED", "CANCELLED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"):
+            st = "CANCELLED"
+        else:
+            st = raw or "UNKNOWN"
+        exec_raw = ro.get("executedQty")
+        filled_qty = float(exec_raw) if exec_raw not in (None, "") else None
+        quote_raw = ro.get("cumQuote")
+        filled_val = float(quote_raw) if quote_raw not in (None, "") and float(quote_raw) > 0 else None
+        avg_px = float(ro.get("avgPrice") or 0.0)
+        if avg_px <= 0.0 and filled_val and filled_qty and filled_qty > 0:
+            avg_px = filled_val / filled_qty
+        side = str(ro.get("side") or "").upper()
+        position_side = str(ro.get("positionSide") or "").upper()
+        closes_hedge_leg = (position_side, side) in (("LONG", "SELL"), ("SHORT", "BUY"))
+        return {
+            "status": st,
+            "raw_status": raw,
+            "order_id": str(ro.get("orderId") or ""),
+            "client_order_id": str(ro.get("clientOrderId") or cid_fallback),
+            "symbol": str(ro.get("symbol") or ""),
+            "side": str(ro.get("side") or ""),
+            "qty": float(ro.get("origQty") or 0.0),
+            "filled_qty": filled_qty,
+            "filled_value": filled_val,
+            "avg_price": avg_px,
+            "fee": None,
+            "trigger_price": float(ro.get("stopPrice") or 0.0),
+            "reduce_only": str(ro.get("reduceOnly")).lower() == "true" or closes_hedge_leg,
+            "working_stop": raw == "NEW" and ro.get("type") == "STOP_MARKET" and float(ro.get("stopPrice") or 0) > 0,
+            "updated_ms": int(ro.get("updateTime") or 0),
+        }
 
     def get_order_by_cid(self, sym: str, client_order_id: str) -> dict[str, Any]:
         cid = str(client_order_id)[:36]
-        r = self.E.req("/fapi/v1/algoOrder", {"clientAlgoId": cid})
-        if isinstance(r, dict) and not r.get("ERR") and r.get("algoId"):
-            raw = str(r.get("algoStatus") or "")
-            st = "OPEN" if raw == "NEW" else ("FILLED" if raw == "FINISHED" else "CANCELLED")
+        any_error = False
+        last_err: Any = None
+
+        r = self._trade_engine.req("/fapi/v1/algoOrder", {"symbol": sym, "clientAlgoId": cid})
+        r_cls = self._classify_err(r)
+        if (r_cls == "ok" and r.get("algoId") and r.get("symbol") == sym
+                and r.get("clientAlgoId") == cid):
+            raw = str(r.get("algoStatus") or "").upper()
+            actual_oid = r.get("actualOrderId")
+            if actual_oid not in (None, "", 0, "0"):
+                child = self._trade_engine.req("/fapi/v1/order", {"symbol": sym, "orderId": actual_oid})
+                if (self._classify_err(child) != "ok" or str(child.get("orderId")) != str(actual_oid)
+                        or child.get("symbol") != sym):
+                    return {"status": "UNKNOWN", "raw_status": raw, "client_order_id": cid, "triggered": True}
+                norm = self._normalize_regular_order(child, cid_fallback=cid)
+                if norm["status"] == "OPEN":
+                    norm["status"] = "TRIGGERED"
+                norm.update(client_order_id=cid, order_id=str(r["algoId"]), triggered=True,
+                            trigger_price=float(r.get("triggerPrice") or 0.0))
+                return norm
+            if raw in ("NEW", "OPEN", "PENDING"):
+                st = "OPEN"
+            elif raw in ("TRIGGERING", "TRIGGERED"):
+                st = "TRIGGERED"
+            elif raw in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED"):
+                st = "CANCELLED"
+            else:
+                st = "UNKNOWN"
+            # quantity and triggerPrice describe the parent instruction, not an execution.
+            f_qty = 0.0 if st in ("OPEN", "CANCELLED") else None
             return {
                 "status": st,
                 "raw_status": raw,
                 "order_id": str(r.get("algoId")),
-                "client_order_id": cid,
-                "symbol": sym,
-                "filled_qty": float(r.get("quantity") or 0.0) if st == "FILLED" else 0.0,
-                "avg_price": float(r.get("actualPrice") or r.get("triggerPrice") or 0.0),
-                "fee": None,  # This endpoint omits execution commissions.
-            }
-        ro = self.E.req("/fapi/v1/order", {"symbol": sym, "origClientOrderId": cid})
-        if isinstance(ro, dict) and not ro.get("ERR") and ro.get("orderId"):
-            raw = str(ro.get("status") or "")
-            st = "OPEN" if raw in ("NEW", "PARTIALLY_FILLED") else ("FILLED" if raw == "FILLED" else "CANCELLED")
-            return {
-                "status": st,
-                "raw_status": raw,
-                "order_id": str(ro.get("orderId")),
-                "client_order_id": cid,
-                "symbol": sym,
-                "filled_qty": float(ro.get("executedQty") or 0.0),
-                "avg_price": float(ro.get("avgPrice") or 0.0),
+                "client_order_id": str(r.get("clientAlgoId") or cid),
+                "symbol": str(r.get("symbol") or sym),
+                "side": str(r.get("side") or ""),
+                "qty": float(r.get("quantity") or 0.0),
+                "filled_qty": f_qty,
+                "filled_value": None,
+                "avg_price": 0.0,
+                "triggered": raw in ("TRIGGERING", "TRIGGERED", "FINISHED"), "parent_only": True,
                 "fee": None,
+                "trigger_price": float(r.get("triggerPrice") or 0.0),
+                "reduce_only": str(r.get("reduceOnly") or "").lower() == "true",
+                "updated_ms": int(r.get("updateTime") or r.get("triggerTime") or 0),
             }
+        elif r_cls != "not_found":
+            any_error = True
+            last_err = r
+
+        ro = self._trade_engine.req("/fapi/v1/order", {"symbol": sym, "origClientOrderId": cid})
+        ro_cls = self._classify_err(ro)
+        if (ro_cls == "ok" and ro.get("orderId") and ro.get("symbol") == sym
+                and ro.get("clientOrderId") == cid):
+            return self._normalize_regular_order(ro, cid_fallback=cid)
+        if ro_cls != "not_found":
+            any_error = True
+            last_err = ro
+
+        if any_error:
+            return {"status": "UNKNOWN", "client_order_id": cid, "error": last_err}
         return {"status": "NOT_FOUND", "client_order_id": cid}
+
+    def get_market_executions(self, sym: str, client_order_id: str) -> dict[str, Any]:
+        """Fetch cumulative execution fills & commissions for one CID via /fapi/v1/userTrades."""
+        cid = str(client_order_id)[:36]
+        if not cid:
+            return {}
+        order_id: Any = None
+        reported_qty = None
+        ro = self._trade_engine.req("/fapi/v1/order", {"symbol": sym, "origClientOrderId": cid})
+        if (self._classify_err(ro) == "ok" and ro.get("symbol") == sym
+                and ro.get("clientOrderId") == cid):
+            order_id = ro.get("orderId")
+            if order_id not in (None, "", 0, "0"):
+                reported_qty = ro.get("executedQty")
+        if order_id in (None, "", 0, "0"):
+            ra = self._trade_engine.req("/fapi/v1/algoOrder", {"symbol": sym, "clientAlgoId": cid})
+            if (self._classify_err(ra) == "ok" and ra.get("symbol") == sym
+                    and ra.get("clientAlgoId") == cid):
+                order_id = ra.get("actualOrderId")
+        if order_id in (None, "", 0, "0"):
+            return {}
+        trades = self._trade_engine.req("/fapi/v1/userTrades", {"symbol": sym, "orderId": order_id, "limit": 1000})
+        if not isinstance(trades, list) or not trades:
+            return {}
+        fills: dict[str, tuple[float, float, float | None, int]] = {}
+        for row in trades:
+            if not isinstance(row, dict) or str(row.get("symbol") or "") != sym:
+                return {}
+            if str(row.get("orderId") or "") != str(order_id):
+                continue
+            tid = str(row["id"]) if row.get("id") is not None else ""
+            if not tid:
+                return {}
+            try:
+                qty = float(row["qty"])
+                price = float(row["price"])
+                value = float(row.get("quoteQty") or (qty * price))
+                ts_ms = int(row["time"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return {}
+            if not all(math.isfinite(n) and n > 0 for n in (qty, price, value)) or ts_ms < 0:
+                return {}
+            fee: float | None = None
+            c_asset = str(row.get("commissionAsset") or "").upper()
+            if not c_asset or c_asset == self.settle_coin:
+                fee = BybitAdapter._fee_amount(row.get("commission"))
+            fill = (qty, value, fee, ts_ms)
+            if tid in fills and fills[tid] != fill:
+                return {}
+            fills[tid] = fill
+        if not fills:
+            return {}
+        quantities, values, fees, timestamps = zip(*fills.values())
+        tot_q = math.fsum(quantities)
+        # A full page can omit earlier fills. Only use it when the order confirms the total.
+        if len(trades) >= 1000:
+            try:
+                if not math.isclose(tot_q, float(reported_qty), rel_tol=1e-12, abs_tol=0.0):
+                    return {}
+            except (TypeError, ValueError, OverflowError):
+                return {}
+        tot_v = math.fsum(values)
+        return {
+            "status": "UNKNOWN",
+            "client_order_id": cid,
+            "symbol": sym,
+            "filled_qty": tot_q,
+            "filled_value": tot_v,
+            "avg_price": tot_v / tot_q,
+            "fee": None if None in fees else math.fsum(fees),
+            "updated_ms": max(timestamps),
+        }
 
     def place_stop_entry(self, sym: str, pos_side: str, qty: float, trigger_px: float, client_order_id: str) -> dict[str, Any]:
         side = "BUY" if pos_side == "long" else "SELL"
-        r = self.E.place_algo(sym, side, "STOP_MARKET", qty, trigger_px, reduce=False, cid=str(client_order_id)[:36])
+        cid = str(client_order_id)[:36]
+        r = self._trade_engine.place_algo(
+            sym, side, "STOP_MARKET", qty, trigger_px,
+            reduce=False, cid=cid, position_side=self.position_side_str(pos_side),
+        )
         ok = isinstance(r, dict) and not r.get("ERR") and bool(r.get("algoId"))
-        return {"ok": ok, "order_id": str(r.get("algoId") or "") if ok else "", "client_order_id": str(client_order_id)[:36], "raw": r}
+        return {"ok": ok, "order_id": str(r.get("algoId") or "") if ok else "", "client_order_id": cid, "error": None if ok else r, "raw": r}
 
     def place_market_entry(self, sym: str, pos_side: str, qty: float, client_order_id: str) -> dict[str, Any]:
         side = "BUY" if pos_side == "long" else "SELL"
-        r = self.E.market(sym, side, qty, reduce=False, client_order_id=str(client_order_id)[:36])
+        cid = str(client_order_id)[:36]
+        r = self._trade_engine.market(
+            sym, side, qty, reduce=False, client_order_id=cid, position_side=self.position_side_str(pos_side),
+        )
         ok = isinstance(r, dict) and not r.get("ERR") and bool(r.get("orderId"))
-        return {"ok": ok, "order_id": str(r.get("orderId") or "") if ok else "", "client_order_id": str(client_order_id)[:36], "raw": r}
+        return {"ok": ok, "order_id": str(r.get("orderId") or "") if ok else "", "client_order_id": cid, "error": None if ok else r, "raw": r}
 
     def place_reduce_stop(self, sym: str, pos_side: str, qty: float, stop_px: float, client_order_id: str) -> dict[str, Any]:
         close_side = "SELL" if pos_side == "long" else "BUY"
-        r = self.E.place_algo(sym, close_side, "STOP_MARKET", qty, stop_px, reduce=True, cid=str(client_order_id)[:36])
+        cid = str(client_order_id)[:36]
+        r = self._trade_engine.place_algo(
+            sym, close_side, "STOP_MARKET", qty, stop_px,
+            reduce=True, cid=cid, position_side=self.position_side_str(pos_side),
+        )
         ok = isinstance(r, dict) and not r.get("ERR") and bool(r.get("algoId"))
-        return {"ok": ok, "order_id": str(r.get("algoId") or "") if ok else "", "client_order_id": str(client_order_id)[:36], "raw": r}
+        return {"ok": ok, "order_id": str(r.get("algoId") or "") if ok else "", "client_order_id": cid, "error": None if ok else r, "raw": r}
 
     def close_position_market(self, sym: str, pos_side: str, qty: float, client_order_id: str) -> dict[str, Any]:
         close_side = "SELL" if pos_side == "long" else "BUY"
-        r = self.E.market(sym, close_side, qty, reduce=True, client_order_id=str(client_order_id)[:36])
+        cid = str(client_order_id)[:36]
+        r = self._trade_engine.market(
+            sym, close_side, qty, reduce=True, client_order_id=cid, position_side=self.position_side_str(pos_side),
+        )
         ok = isinstance(r, dict) and not r.get("ERR") and bool(r.get("orderId"))
-        return {"ok": ok, "order_id": str(r.get("orderId") or "") if ok else "", "client_order_id": str(client_order_id)[:36], "raw": r}
+        return {"ok": ok, "order_id": str(r.get("orderId") or "") if ok else "", "client_order_id": cid, "error": None if ok else r, "raw": r}
 
     def cancel_order(self, sym: str, *, order_id: str | None = None, client_order_id: str | None = None) -> dict[str, Any]:
-        if order_id:
-            r = self.E.cancel_algo(int(order_id))
-            ok = isinstance(r, dict) and not r.get("ERR")
-            return {"ok": ok, "raw": r}
-        return {"ok": False, "error": "Binance cancel_algo requires order_id"}
+        if not order_id and not client_order_id:
+            return {"ok": False, "error": "need order_id or client_order_id"}
+        ra = self._trade_engine.cancel_algo(algo_id=order_id, client_algo_id=client_order_id, sym=sym)
+        if isinstance(ra, dict) and not ra.get("ERR"):
+            return {"ok": True, "raw": ra}
+        body = ra.get("body") if isinstance(ra, dict) else None
+        code = body.get("code") if isinstance(body, dict) else None
+        if not client_order_id or code not in self._BENIGN_CANCEL_CODES:
+            return {"ok": False, "error": ra, "triggered": code == -4117}
+        # The parent algoId is in a separate namespace from the regular orderId.
+        ro = self._trade_engine.cancel_regular_order(sym, order_id=None, client_order_id=client_order_id)
+        if isinstance(ro, dict) and not ro.get("ERR"):
+            return {"ok": True, "raw": ro}
+        body = ro.get("body") if isinstance(ro, dict) else None
+        if isinstance(body, dict) and body.get("code") in self._BENIGN_CANCEL_CODES:
+            return {"ok": True, "raw": ro}
+        return {"ok": False, "error": {"algo": ra, "order": ro}}
 
 
 # ---------------------------------------------------------------------------
@@ -993,6 +1374,9 @@ class PaperAdapter:
                     self._ledger["positions"].pop(key, None)
                 else:
                     pos["qty"] = rem
+
+    def account_identity(self) -> str:
+        return ""
 
     # -- delegated read-only public market data --
 
@@ -1144,8 +1528,10 @@ class PaperAdapter:
         target = (coin or self.settle_coin).upper()
         return {"coin": target, "wallet": self.initial_wallet, "equity": self.initial_wallet, "available": self.initial_wallet}
 
-    def ensure_symbol_setup(self, sym: str, leverage: int, hedge_mode: bool | None = None) -> dict[str, Any]:
-        return {"symbol": sym, "mode": "paper_hedge", "leverage": int(leverage)}
+    def ensure_symbol_setup(
+        self, sym: str, leverage: int, hedge_mode: bool | None = None, isolate_margin: bool = True,
+    ) -> dict[str, Any]:
+        return {"symbol": sym, "mode": "paper_hedge", "mode_ok": True, "leverage": int(leverage)}
 
     def get_positions(self, symbols: tuple[str, ...] | list[str] | None = None) -> list[dict[str, Any]]:
         wanted = set(symbols) if symbols else None
@@ -1311,28 +1697,99 @@ class PaperAdapter:
         return {"ok": True}
 
 
+def is_mainnet_trade_url(url: str) -> bool:
+    """Require live confirmation for remote endpoints other than known demo/testnet hosts."""
+    if not url:
+        return False
+    host = urllib.parse.urlsplit(url.strip()).hostname
+    if not host:
+        raise ValueError("Trading base URL must include a hostname")
+    host = host.rstrip(".")
+    if host in {
+        "localhost", "api-demo.bybit.com", "api-testnet.bybit.com", "api-demo-testnet.bybit.com",
+        "api-testnet.manepa.jp", "api-testnet.spark-fintech.com",
+        "demo-fapi.binance.com", "testnet.binancefuture.com",
+    }:
+        return False
+    try:
+        return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return True
+
+
+def _checked_trade_base(cfg: dict[str, str], exchange: str, *, read_only: bool) -> str:
+    if exchange == "bybit":
+        base = str(cfg.get("BYBIT_BASE") or "").strip() or "https://api-demo.bybit.com"
+    elif exchange == "binance":
+        base = str(cfg.get("BASE") or "").strip() or "https://demo-fapi.binance.com"
+    else:
+        raise ValueError(f"unsupported EXCHANGE={exchange!r}; expected 'bybit' or 'binance'")
+    if not read_only and is_mainnet_trade_url(base):
+        confirm = str(cfg.get("LIVE_TRADE_CONFIRM") or os.environ.get("LIVE_TRADE_CONFIRM") or "").strip()
+        if confirm != "YES":
+            raise RuntimeError(f"SAFETY GATE: Live trading endpoint {base} requires LIVE_TRADE_CONFIRM=YES.")
+    return base
+
+
+def validate_trade_target(
+    env: dict[str, str] | None = None,
+    *,
+    paper: bool = False,
+    dry_run: bool = False,
+) -> None:
+    """Validate credentials and block accidental live mainnet launches without LIVE_TRADE_CONFIRM=YES."""
+    if paper:
+        return
+    cfg = load_dotenv() if env is None else env
+    ex = str(cfg.get("EXCHANGE") or "bybit").strip().lower()
+    _checked_trade_base(cfg, ex, read_only=dry_run)
+    if ex == "bybit":
+        key = str(cfg.get("BYBIT_DEMO_API_KEY") or cfg.get("BYBIT_API_KEY") or "").strip()
+        sec = str(cfg.get("BYBIT_DEMO_API_SECRET") or cfg.get("BYBIT_API_SECRET") or "").strip()
+        cred_hint = "BYBIT_DEMO_API_KEY / BYBIT_DEMO_API_SECRET"
+    else:
+        key = str(cfg.get("BINANCE_API_KEY") or "").strip()
+        sec = str(cfg.get("BINANCE_API_SECRET") or "").strip()
+        cred_hint = "BINANCE_API_KEY / BINANCE_API_SECRET"
+    if not dry_run and (not key or not sec):
+        raise RuntimeError(
+            f"Missing API credentials ({cred_hint}) for EXCHANGE={ex} non-paper mode. "
+            "Configure config/.env or pass --paper / --dry-run."
+        )
+
+
 def build_adapter(
     env: dict[str, str] | None = None,
     *,
     paper: bool = False,
+    dry_run: bool = False,
     ledger_path: str | None = None,
 ) -> BybitAdapter | BinanceAdapter | PaperAdapter:
     """Factory selecting BybitAdapter, BinanceAdapter, or PaperAdapter wrapping official market data."""
     cfg = load_dotenv() if env is None else env
     ex = str(cfg.get("EXCHANGE") or "bybit").strip().lower()
+    read_only = paper or dry_run
+    trade_base = _checked_trade_base(cfg, ex, read_only=read_only)
     if ex == "bybit":
         base_adapter: BybitAdapter | BinanceAdapter = BybitAdapter(
-            api_key="" if paper else (cfg.get("BYBIT_DEMO_API_KEY") or cfg.get("BYBIT_API_KEY") or ""),
-            api_secret="" if paper else (cfg.get("BYBIT_DEMO_API_SECRET") or cfg.get("BYBIT_API_SECRET") or ""),
-            trade_base=cfg.get("BYBIT_BASE") or "https://api-demo.bybit.com",
+            api_key="" if read_only else (cfg.get("BYBIT_DEMO_API_KEY") or cfg.get("BYBIT_API_KEY") or ""),
+            api_secret="" if read_only else (cfg.get("BYBIT_DEMO_API_SECRET") or cfg.get("BYBIT_API_SECRET") or ""),
+            trade_base=trade_base,
             market_base=cfg.get("BYBIT_MARKET_BASE") or "https://api.bybit.com",
             settle_coin=cfg.get("BYBIT_SETTLE_COIN") or "USDT",
             hedge_mode=str(cfg.get("BYBIT_HEDGE_MODE") or "true").lower() not in ("0", "false", "no"),
         )
-    elif ex == "binance":
-        base_adapter = BinanceAdapter(settle_coin=cfg.get("BINANCE_SETTLE_COIN") or "USDC")
     else:
-        raise ValueError(f"unsupported EXCHANGE={ex!r}; expected 'bybit' or 'binance'")
+        base_adapter = BinanceAdapter(
+            api_key="" if read_only else (cfg.get("BINANCE_API_KEY") or ""),
+            api_secret="" if read_only else (cfg.get("BINANCE_API_SECRET") or ""),
+            trade_base=trade_base,
+            market_base=cfg.get("BINANCE_MARKET_BASE") or None,
+            settle_coin=cfg.get("BINANCE_SETTLE_COIN") or "USDC",
+            hedge_mode=str(cfg.get("BINANCE_HEDGE_MODE") or "true").lower() not in ("0", "false", "no"),
+            public_only=read_only,
+            backoff_path=cfg.get("PAPER_BACKOFF_PATH"),
+        )
 
     if paper:
         return PaperAdapter(

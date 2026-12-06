@@ -1,6 +1,7 @@
 """Unit tests for paper notify change detection. No network."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -281,6 +282,162 @@ class AfterCycleTests(unittest.TestCase):
     def test_notify_exception_does_not_raise(self):
         with mock.patch.object(N, "_after_cycle_inner", side_effect=RuntimeError("boom")):
             N.after_cycle(_state())  # must not raise
+
+
+class TwoBookNotifyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = self.tmpdir.name
+        for k, v in {
+            "WEBHOOK_PATH": os.path.join(self.root, "webhook.json"),
+            "SNAPSHOT_PATH": os.path.join(self.root, "notify_snapshot.json"),
+            "ALERTS_PATH": os.path.join(self.root, "notify_alerts.jsonl"),
+            "ROOT": self.root,
+        }.items():
+            p = mock.patch.object(N, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def _tb_state(e0_pos=None, b4_pos=None, e0_pend=None, skim=0, brake=1.0):
+        return {
+            "exchange": "bybit",
+            "e0": {
+                "positions": e0_pos or {},
+                "pending": e0_pend or {},
+                "sizing": {"skim_count": skim, "vault_reserved": skim * 1500.0, "last_brake_mult": brake},
+                "retired_stops": {},
+            },
+            "b4": {
+                "positions": b4_pos or {},
+                "pending": {},
+                "sizing": {"skim_count": 0, "vault_reserved": 0.0, "last_brake_mult": 1.0},
+                "retired_stops": {},
+            },
+        }
+
+    def test_placeholder_webhook_treated_as_unconfigured(self):
+        with open(os.path.join(self.root, "webhook.json"), "w", encoding="utf-8") as f:
+            f.write('{"url": "PASTE_WEBHOOK_URL", "key": "PASTE_SENDER_KEY"}')
+        self.assertEqual(N.load_webhook(), ("", ""))
+
+    def test_local_only_advances_positions_and_reports_mismatch_once_per_occurrence(self):
+        empty = self._tb_state()
+        opened = self._tb_state(b4_pos={"BTCUSDT": {"side": "long", "qty": 0.1, "entry": 50_000}})
+        mismatch = {"kind": "reconcile_mismatch", "symbol": "BTCUSDT", "virtual_qty": 0.1, "exchange_qty": 0.2}
+        with mock.patch.object(N, "post_webhook") as post:
+            N.after_twobook_tick(empty, runtime_dir=self.root)
+            for _ in range(65):
+                N.after_twobook_tick(opened, runtime_dir=self.root, extra_events=[mismatch])
+            snap = N._load_json(N.SNAPSHOT_PATH, {})
+            self.assertIn("BTCUSDT", snap["books"]["b4"]["positions"])
+            self.assertFalse(any(key.startswith("_pending") for key in snap))
+            N.after_twobook_tick(empty, runtime_dir=self.root)
+            N.after_twobook_tick(empty, runtime_dir=self.root, extra_events=[mismatch])
+        post.assert_not_called()
+        with open(N.ALERTS_PATH, encoding="utf-8") as f:
+            rows = [json.loads(line) for line in f]
+        self.assertEqual([row["status"] for row in rows], ["local_only"] * 3)
+        self.assertEqual([[ev["kind"] for ev in row["events"]] for row in rows], [
+            ["position_opened", "reconcile_mismatch"], ["position_closed"], ["reconcile_mismatch"],
+        ])
+
+    def test_removing_webhook_drains_legacy_pending_even_during_backoff(self):
+        event = {"kind": "reconcile_mismatch", "symbol": "ETHUSDT"}
+        state = self._tb_state()
+        old = N.twobook_snapshot_from_state(state)
+        old.update(_pending_extra=[event] * 256, _pending_try=N.time.time(), _pending_fp=N.event_fingerprint([event]))
+        N._atomic_write(N.SNAPSHOT_PATH, old)
+        with mock.patch.object(N, "post_webhook") as post:
+            N.after_twobook_tick(state, runtime_dir=self.root, extra_events=[event])
+            with mock.patch.object(N, "load_webhook", return_value=("endpoint", "key")):
+                N.after_twobook_tick(state, runtime_dir=self.root, extra_events=[event])
+        post.assert_not_called()
+        snap = N._load_json(N.SNAPSHOT_PATH, {})
+        self.assertFalse(any(key.startswith("_pending") for key in snap))
+        with open(N.ALERTS_PATH, encoding="utf-8") as f:
+            row, = [json.loads(line) for line in f]
+        self.assertEqual((row["status"], row["events"]), ("local_only", [event]))
+
+    def test_failed_delivery_keeps_bounded_unique_extras_until_recovery(self):
+        state = self._tb_state()
+        events = [{"kind": "oco_whipsaw", "entry_px": i} for i in range(60)]
+        mismatch = {"kind": "reconcile_mismatch", "symbol": "BTCUSDT"}
+        with mock.patch.object(N, "load_webhook", return_value=("endpoint", "key")), \
+             mock.patch.object(N, "post_webhook", side_effect=[False, False, True]) as post, \
+             mock.patch.object(N.time, "time", return_value=1_000) as clock:
+            N.after_twobook_tick(state, runtime_dir=self.root, extra_events=events + [mismatch] * 100)
+            retained = (events + [mismatch])[-50:]
+            self.assertEqual(N._load_json(N.SNAPSHOT_PATH, {})["_pending_extra"], retained)
+            N.after_twobook_tick(state, runtime_dir=self.root, extra_events=[mismatch])
+            self.assertEqual(post.call_count, 1)
+            new_event = {"kind": "account_underfunded", "wallet": 100}
+            N.after_twobook_tick(state, runtime_dir=self.root, extra_events=[new_event, mismatch])
+            retained = (retained + [new_event])[-50:]
+            self.assertEqual(N._load_json(N.SNAPSHOT_PATH, {})["_pending_extra"], retained)
+            clock.return_value += N.RETRY_SEC
+            N.after_twobook_tick(state, runtime_dir=self.root, extra_events=[mismatch])
+            self.assertEqual(post.call_args.args[0], retained)
+            self.assertNotIn("_pending_extra", N._load_json(N.SNAPSHOT_PATH, {}))
+            N.after_twobook_tick(state, runtime_dir=self.root, extra_events=[mismatch])
+            self.assertEqual(post.call_count, 3)
+
+    def test_twobook_tick_diff_and_extra_event_retry(self):
+        posted = []
+
+        def fake_post(events, snap, **kwargs):
+            posted.append(list(events))
+            return len(posted) >= 2  # Fail first attempt, succeed on second!
+
+        with mock.patch.object(N, "load_webhook", return_value=("endpoint", "key")), \
+             mock.patch.object(N, "post_webhook", side_effect=fake_post), mock.patch.object(N, "RETRY_SEC", 0):
+            # 1. Baseline with bootstrap anomaly (extra_events) -> attempts post immediately, fails, persists _pending_extra
+            N.after_twobook_tick(
+                self._tb_state(),
+                instance_id="twobook",
+                runtime_dir=self.root,
+                extra_events=[{"kind": "account_underfunded", "wallet": 5000.0}],
+            )
+            self.assertEqual(len(posted), 1)
+            self.assertEqual(posted[0][0]["kind"], "account_underfunded")
+
+            # 2. Next tick also opens an E0 position -> retries carried account_underfunded + new position_opened and succeeds!
+            st2 = self._tb_state(
+                e0_pos={
+                    "BTCUSDT": {
+                        "symbol": "BTCUSDT",
+                        "tranche": "E0",
+                        "side": "long",
+                        "qty": 0.1,
+                        "entry": 60000.0,
+                        "sl": 58500.0,
+                        "trail_stage": "initial",
+                    }
+                }
+            )
+            N.after_twobook_tick(st2, instance_id="twobook", runtime_dir=self.root)
+            self.assertEqual(len(posted), 2)
+            kinds = [e["kind"] for e in posted[1]]
+            self.assertIn("account_underfunded", kinds)
+            self.assertIn("position_opened", kinds)
+
+            # 3. Tightening SL emits sl_updated (not position_changed)
+            st3 = self._tb_state(
+                e0_pos={
+                    "BTCUSDT": {
+                        "symbol": "BTCUSDT",
+                        "tranche": "E0",
+                        "side": "long",
+                        "qty": 0.1,
+                        "entry": 60000.0,
+                        "sl": 59200.0,
+                        "trail_stage": "chand_m3",
+                    }
+                }
+            )
+            N.after_twobook_tick(st3, instance_id="twobook", runtime_dir=self.root)
+            self.assertEqual(posted[-1][0]["kind"], "sl_updated")
 
 
 if __name__ == "__main__":
