@@ -4,6 +4,7 @@
   const VIEW_META = {
     overview: ["总览与状态", "监控进程心跳、Bybit 模拟盘权益曲线、双账本资金与回撤刹车状态"],
     compare: ["多方案对比", "同图对比各前推方案收益率曲线、当前持仓与历史平仓记录"],
+    h3: ["Book C · H3 拥挤反转", "1H PIT Top-50 极端资金费率力竭反转 · Post-Only Maker 1x vs x3 纸面对照"],
     live: ["实盘详情", "E0 / B4 独立账本、挂单 Pending OCO、追踪止损、滚仓与冷却期"],
     logs: ["实时日志流", "支持 SSE 实时增量追踪、级别着色与关键词/正则检索"],
     backtests: ["回测分析对比", "资金曲线、水下回撤、多组归一化叠加与本地 K 线交易复盘"],
@@ -15,6 +16,11 @@
     pollTimer: null,
     status: null,
     live: null,
+    h3Live: null,
+    showH3: false,
+    h3ChartMode: "ret",
+    h3ChartRange: "all",
+    h3EquityList: [],
     showBacktests: false,
     selectedInstanceId: null,
     // Live equity series
@@ -200,6 +206,9 @@
     } else if (view === "compare") {
       renderCompareView();
       refreshCompareEquity();
+    } else if (view === "h3") {
+      renderH3View();
+      refreshH3Equity();
     } else if (view === "logs") {
       populateLogFiles();
       if (state.logFile && !state.logEntries.length) loadLogTail();
@@ -217,13 +226,20 @@
 
   async function refreshRuntime() {
     try {
-      const [status, live] = await Promise.all([apiGet("/api/status"), apiGet("/api/live")]);
+      const [status, live, h3Live] = await Promise.all([
+        apiGet("/api/status"),
+        apiGet("/api/live"),
+        apiGet("/api/h3").catch(() => null),
+      ]);
       state.status = status;
       state.live = live;
+      if (h3Live) state.h3Live = h3Live;
 
-      // Feature toggle for backtests (auto-hidden on VPS with 0 runs)
+      // Feature toggle for backtests & Book C (H3)
       const showBT = Boolean(status.features ? status.features.backtests : (status.counts?.backtest_runs || 0) > 0);
       applyBacktestsVisibility(showBT);
+      const showH3 = Boolean(status.features?.h3 || (h3Live?.h3_instances && h3Live.h3_instances.length > 0));
+      applyH3Visibility(showH3);
 
       const now = new Date();
       const tStr = now.toTimeString().slice(0, 8);
@@ -234,6 +250,7 @@
       renderTopStatus();
       renderOverview();
       renderCompareView();
+      renderH3View();
       renderLive();
       populateLogFiles();
 
@@ -241,6 +258,9 @@
       refreshOverviewEquity();
       if (state.activeView === "compare") {
         refreshCompareEquity();
+      }
+      if (state.activeView === "h3") {
+        refreshH3Equity();
       }
       if (showBT && !state.backtests.length) {
         loadBacktests();
@@ -260,6 +280,17 @@
     if (mBtn) mBtn.style.display = show ? "" : "none";
     if (ovPanel) ovPanel.style.display = show ? "" : "none";
     if (!show && state.activeView === "backtests") {
+      switchView("overview");
+    }
+  }
+
+  function applyH3Visibility(show) {
+    state.showH3 = show;
+    const navBtn = $("nav-item-h3");
+    const mBtn = $("m-tab-h3");
+    if (navBtn) navBtn.style.display = show ? "" : "none";
+    if (mBtn) mBtn.style.display = show ? "" : "none";
+    if (!show && state.activeView === "h3") {
       switchView("overview");
     }
   }
@@ -496,7 +527,21 @@
       })
       .join("");
 
-    $("overview-process-grid").innerHTML = tbCardsHtml;
+    const h3ProcList = Array.isArray(st.processes.h3_instances) ? st.processes.h3_instances : [];
+    const h3CardsHtml = h3ProcList
+      .map((hb) => {
+        const title = `H3 · ${hb.tag || hb.id}`;
+        const sub = `h3_daemon (${hb.max_leverage || 1}x · Top-${hb.top_n || 50})`;
+        return renderProcessCard(title, sub, hb, [
+          ["延迟", hb.age_sec != null ? `${hb.age_sec}s` : "--"],
+          ["运行", fmtDuration(hb.uptime_sec)],
+          ["模式", hb.exchange ? `${hb.exchange}${hb.dry_run ? "(D)" : ""}` : "--"],
+          ["杠杆", `${hb.max_leverage || 1}x (${hb.sizing_preset || "-"})`],
+        ]);
+      })
+      .join("");
+
+    $("overview-process-grid").innerHTML = tbCardsHtml + h3CardsHtml;
 
     // TwoBook Equity & Brake Panel
     const allInst = getTwobookInstances().filter((x) => x && x.available && x.combined);
@@ -2012,6 +2057,317 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") $("kline-modal").style.display = "none";
     });
+
+    const h3ModeGroup = $("h3-chart-mode");
+    if (h3ModeGroup) {
+      h3ModeGroup.querySelectorAll(".chip").forEach((ch) => {
+        ch.addEventListener("click", () => {
+          state.h3ChartMode = ch.dataset.mode;
+          h3ModeGroup.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === ch));
+          renderH3Chart();
+        });
+      });
+    }
+    const h3RangeGroup = $("h3-chart-range");
+    if (h3RangeGroup) {
+      h3RangeGroup.querySelectorAll(".chip").forEach((ch) => {
+        ch.addEventListener("click", () => {
+          state.h3ChartRange = ch.dataset.range;
+          h3RangeGroup.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === ch));
+          refreshH3Equity();
+        });
+      });
+    }
+  }
+
+  // ---------------- Render Book C: H3 Crowded Exhaustion ----------------
+
+  async function refreshH3Equity() {
+    try {
+      const qs = new URLSearchParams({
+        instance: "all",
+        range: state.h3ChartRange,
+        max_points: "400",
+      });
+      const res = await apiGet(`/api/h3/equity?${qs.toString()}`);
+      state.h3EquityList = res.instances || [];
+      if (state.activeView === "h3") {
+        renderH3Chart();
+      }
+    } catch (_) {}
+  }
+
+  function renderH3Chart() {
+    const canvas = $("canvas-h3-equity");
+    if (!canvas) return;
+    const list = state.h3EquityList || [];
+    if (!list.length) {
+      window.AGYCharts.drawEmpty(canvas, "等待 H3 实例采样净值数据");
+      return;
+    }
+    const palette = ["#10b981", "#38bdf8", "#a78bfa", "#f59e0b"];
+    const isPct = state.h3ChartMode === "ret";
+    const series = list.map((inst, idx) => {
+      const label = `${inst.tag || inst.id} (${inst.max_leverage || 1}x)`;
+      const color = palette[idx % palette.length];
+      return {
+        name: label,
+        color,
+        width: 2,
+        points: (inst.points || []).map((p) => ({
+          ms: p.ms,
+          t: p.t,
+          y: isPct ? p.ret_pct : p.total_eq,
+          raw: p,
+        })),
+      };
+    });
+    $("h3-chart-legend").innerHTML = series
+      .map((s) => `<span style="color:${s.color};margin-right:10px;">● ${esc(s.name)}</span>`)
+      .join("");
+
+    window.AGYCharts.drawLineChart(canvas, series, {
+      isPct,
+      zeroLine: isPct,
+      endDots: true,
+      onHover: (hits) => {
+        if (!hits || !hits.length) return;
+        const parts = hits.map((h) => {
+          const val = isPct ? fmtPct(h.point.y, 2, true) : fmtNum(h.point.y, 2);
+          return `${h.series.name}: ${val}`;
+        });
+        $("h3-hover-info").textContent = `${fmtTimeShort(hits[0].point.t)} | ${parts.join(" · ")}`;
+      },
+    });
+  }
+
+  function renderH3View() {
+    const data = state.h3Live;
+    const instances = Array.isArray(data?.h3_instances) ? data.h3_instances.filter((x) => x && x.available && x.h3) : [];
+    const activeCount = instances.reduce(
+      (acc, inst) => acc + (inst.h3.positions?.length || 0) + (inst.h3.pending?.length || 0),
+      0
+    );
+    const navB = $("nav-badge-h3");
+    if (navB) {
+      navB.textContent = String(activeCount || instances.length);
+      navB.classList.toggle("muted", activeCount === 0);
+    }
+    const mB = $("m-badge-h3");
+    if (mB) {
+      mB.textContent = String(activeCount || instances.length);
+      mB.classList.toggle("zero", !activeCount && !instances.length);
+    }
+    const instTbl = $("h3-instances-table");
+    if (!instTbl) return;
+
+    if (!instances.length) {
+      instTbl.innerHTML = `<div class="empty-state">暂无运行中的 H3 实例</div>`;
+      $("h3-positions-table").innerHTML = `<div class="empty-state">无在持仓位</div>`;
+      $("h3-pending-table").innerHTML = `<div class="empty-state">无排队挂单</div>`;
+      $("h3-radar-table").innerHTML = `<div class="empty-state">等待首次整点扫描</div>`;
+      $("h3-trades-table").innerHTML = `<div class="empty-state">暂无历史平仓</div>`;
+      return;
+    }
+
+    // 1. Instances & Maker Fill-Rate Comparison Table
+    const rowsHtml = instances
+      .map((inst) => {
+        const b = inst.h3;
+        const st = b.stats || {};
+        const att = st.maker_attempted || 0;
+        const fil = st.maker_filled || 0;
+        const exp = st.maker_expired || 0;
+        const rej = st.maker_rejected || 0;
+        const fillRateTxt = st.fill_rate != null ? fmtPct(st.fill_rate, 1) : "--";
+        const hbSt = inst.heartbeat?.status || "offline";
+        const pillCls = hbSt === "online" ? "pill-green" : hbSt === "stale" ? "pill-amber" : "";
+        return `
+          <tr>
+            <td class="mono"><strong>${esc(inst.tag || inst.id)}</strong> <span class="pill ${pillCls}">${esc(hbSt)}</span></td>
+            <td class="mono">${esc(inst.max_leverage || 1)}x (${esc(inst.sizing_preset || "-")})</td>
+            <td class="mono">${fmtNum(b.total_with_vault)}</td>
+            <td class="mono ${clsSign(b.return_pct)}">${fmtPct(b.return_pct, 2, true)}</td>
+            <td class="mono ${b.drawdown_pct > 0 ? "neg" : ""}">${fmtPct(-b.drawdown_pct, 2)}</td>
+            <td class="mono">${fmtNum(b.slot_usdc, 0)} (${b.brake_mult}x)</td>
+            <td class="mono">${b.positions.length} 持仓 / ${b.pending.length} 挂单</td>
+            <td class="mono">${att} 试 / ${fil} 成 / ${exp} 撤 / ${rej} 拒 (${fillRateTxt})</td>
+            <td class="mono">${b.trade_count} (${fmtPct(b.win_rate, 0)})</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    instTbl.innerHTML = `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>实例</th>
+            <th>逐仓上限</th>
+            <th>总权益(含金库)</th>
+            <th>总收益率</th>
+            <th>当前回撤</th>
+            <th>单槽预算(刹车)</th>
+            <th>在持/挂单</th>
+            <th>Post-Only 排队成交率</th>
+            <th>已平笔数(胜率)</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    `;
+
+    // 2. Open Positions
+    const allPos = [];
+    instances.forEach((inst) => {
+      (inst.h3.positions || []).forEach((p) => allPos.push({ inst: inst.tag || inst.id, ...p }));
+    });
+    if (!allPos.length) {
+      $("h3-positions-table").innerHTML = `<div class="empty-state">当前空仓等待信号成交</div>`;
+    } else {
+      $("h3-positions-table").innerHTML = `
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>实例</th><th>标的(排名)</th><th>方向/杠杆</th><th>入场/标记</th><th>止损 SL / 止盈 TP</th><th>浮盈(R)</th><th>资金费</th><th>12H 到期</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${allPos
+              .map(
+                (p) => `
+              <tr>
+                <td class="mono">${esc(p.inst)}</td>
+                <td class="mono"><strong>${esc(p.symbol)}</strong> #${esc(p.pit_rank || "-")}</td>
+                <td class="mono"><span class="${p.side === "long" ? "pos" : "neg"}">${esc(String(p.side).toUpperCase())}</span> ${esc(p.leverage)}x</td>
+                <td class="mono">${fmtNum(p.entry, 4)} / ${fmtNum(p.mark, 4)}</td>
+                <td class="mono">${fmtNum(p.sl, 4)} / ${fmtNum(p.tp, 4)}</td>
+                <td class="mono ${clsSign(p.unrealized_pnl)}">${fmtSigned(p.unrealized_pnl)} (${fmtSigned(p.r_multiple, 2)}R)</td>
+                <td class="mono ${clsSign(p.funding_pnl)}">${fmtSigned(p.funding_pnl, 3)}</td>
+                <td class="mono">${fmtMs(p.time_barrier_ms)}</td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      `;
+    }
+
+    // 3. Resting Post-Only Entries
+    const allPend = [];
+    instances.forEach((inst) => {
+      (inst.h3.pending || []).forEach((p) => allPend.push({ inst: inst.tag || inst.id, ...p }));
+    });
+    if (!allPend.length) {
+      $("h3-pending-table").innerHTML = `<div class="empty-state">当前无排队中的 Post-Only 限价单</div>`;
+    } else {
+      $("h3-pending-table").innerHTML = `
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>实例</th><th>标的(排名)</th><th>方向/杠杆</th><th>限价 Limit</th><th>预设 SL / TP</th><th>名义金额</th><th>1H 过期时刻</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${allPend
+              .map(
+                (p) => `
+              <tr>
+                <td class="mono">${esc(p.inst)}</td>
+                <td class="mono"><strong>${esc(p.symbol)}</strong> #${esc(p.pit_rank || "-")}</td>
+                <td class="mono"><span class="${p.side === "long" ? "pos" : "neg"}">${esc(String(p.side).toUpperCase())}</span> ${esc(p.leverage)}x</td>
+                <td class="mono">${fmtNum(p.limit_px, 4)}</td>
+                <td class="mono">${fmtNum(p.sl_px, 4)} / ${fmtNum(p.tp_px, 4)}</td>
+                <td class="mono">${fmtNum(p.notional_usdt, 0)} USDT</td>
+                <td class="mono">${fmtMs(p.expires_ms)}</td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      `;
+    }
+
+    // 4. Hourly Cross-Sectional Crowding Radar
+    const scan = data?.hourly_scan;
+    const radar = Array.isArray(scan?.radar) ? scan.radar : [];
+    if (!scan || !radar.length) {
+      $("h3-radar-sub").textContent = "等待整点收盘截面扫描写入 h3_hourly_scan.json";
+      $("h3-radar-table").innerHTML = `<div class="empty-state">尚无整点截面数据</div>`;
+    } else {
+      $("h3-radar-sub").textContent = `最新已收盘 1H: ${fmtMs(scan.bar_close_ms)} · 候选 ${scan.universe_count} 币 · PIT Top-50 达标 ${scan.pit_eligible_count} 币 · 当根触发 ${scan.signals?.length || 0} 笔`;
+      $("h3-radar-table").innerHTML = `
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>7D排名</th><th>标的</th><th>收盘价</th><th>资金费率%</th><th>费率 Z-Score</th><th>12H 偏离 Z</th><th>1H OI变化%</th><th>主动买比</th><th>量比 RVOL</th><th>信号状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${radar
+              .map((r) => {
+                const sigBadge = r.signal
+                  ? `<span class="pill ${r.signal === "long" ? "pill-green" : "pill-red"}">${esc(r.signal.toUpperCase())} · ${esc(r.tag)}</span>`
+                  : `<span class="dim">观察中</span>`;
+                return `
+                  <tr>
+                    <td class="mono">#${esc(r.pit_rank)}</td>
+                    <td class="mono"><strong>${esc(r.symbol)}</strong></td>
+                    <td class="mono">${fmtNum(r.close, 4)}</td>
+                    <td class="mono ${clsSign(r.funding_rate)}">${r.funding_rate != null ? fmtPct(r.funding_rate, 4, true) : "--"}</td>
+                    <td class="mono ${Math.abs(r.funding_z || 0) >= 1.5 ? "cyan" : ""}">${fmtSigned(r.funding_z, 2)}</td>
+                    <td class="mono">${fmtSigned(r.ret12_z, 2)}</td>
+                    <td class="mono ${clsSign(r.oi_chg_pct)}">${r.oi_chg_pct != null ? `${fmtSigned(r.oi_chg_pct, 2)}%` : "--"}</td>
+                    <td class="mono">${fmtPct(r.tbr, 1)}</td>
+                    <td class="mono">${fmtNum(r.rvol, 2)}x</td>
+                    <td>${sigBadge}</td>
+                  </tr>`;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      `;
+    }
+
+    // 5. Closed Trade History
+    const allTrades = [];
+    instances.forEach((inst) => {
+      (inst.trades || []).forEach((t) => allTrades.push({ inst: inst.tag || inst.id, ...t }));
+    });
+    allTrades.sort((a, b) => (b.closed_ms || 0) - (a.closed_ms || 0));
+    if (!allTrades.length) {
+      $("h3-trades-table").innerHTML = `<div class="empty-state">暂无历史平仓记录</div>`;
+    } else {
+      $("h3-trades-table").innerHTML = `
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>时间</th><th>实例</th><th>标的</th><th>方向/杠杆</th><th>入场 → 出场</th><th>原因</th><th>R倍数</th><th>手续费</th><th>资金费</th><th>净损益 USDT</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${allTrades
+              .slice(0, 100)
+              .map(
+                (t) => `
+              <tr>
+                <td class="mono">${esc(fmtTimeShort(t.time))}</td>
+                <td class="mono">${esc(t.inst)}</td>
+                <td class="mono"><strong>${esc(t.symbol)}</strong></td>
+                <td class="mono"><span class="${t.side === "long" ? "pos" : "neg"}">${esc(String(t.side).toUpperCase())}</span> ${esc(t.leverage || 1)}x</td>
+                <td class="mono">${fmtNum(t.entry, 4)} → ${fmtNum(t.exit, 4)}</td>
+                <td class="mono">${esc(t.reason)}</td>
+                <td class="mono ${clsSign(t.r_multiple)}">${fmtSigned(t.r_multiple, 2)}R</td>
+                <td class="mono">${fmtNum(t.fees, 3)}</td>
+                <td class="mono ${clsSign(t.funding_pnl)}">${fmtSigned(t.funding_pnl, 3)}</td>
+                <td class="mono ${clsSign(t.net_pnl)}"><strong>${fmtSigned(t.net_pnl, 2)}</strong></td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      `;
+    }
   }
 
   // ---------------- Boot ----------------

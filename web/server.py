@@ -190,6 +190,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/h3":
+            self._send_json(D.get_h3_live_data(runtime_dir=self.server.runtime_dir))
+            return
+
+        if path == "/api/h3/equity":
+            inst_id = (qs.get("instance") or ["all"])[0]
+            range_key = (qs.get("range") or ["all"])[0]
+            max_points = max(40, min(1500, self._int_param(qs, "max_points", 500)))
+            self._send_json(
+                D.get_h3_equity_series(
+                    runtime_dir=self.server.runtime_dir,
+                    instance_id=inst_id,
+                    range_key=range_key,
+                    max_points=max_points,
+                )
+            )
+            return
+
         if path == "/api/logs":
             self._send_json({"files": D.list_log_files(runtime_dir=self.server.runtime_dir)})
             return

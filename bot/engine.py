@@ -440,6 +440,23 @@ def market(sym,side,qty,reduce=False,client_order_id=None,position_side=None):
     if client_order_id: p["newClientOrderId"]=str(client_order_id)[:36]
     return _req("/fapi/v1/order",p,method="POST")
 
+def limit_order(sym, side, qty, price, time_in_force="GTX", reduce=False, client_order_id=None, position_side=None):
+    p = {
+        "symbol": sym,
+        "side": side,
+        "type": "LIMIT",
+        "price": R.fmt_price(price, sym),
+        "quantity": R.fmt_qty(qty, sym),
+        "timeInForce": str(time_in_force or "GTX").upper(),
+    }
+    if position_side in ("LONG", "SHORT"):
+        p["positionSide"] = position_side
+    elif reduce:
+        p["reduceOnly"] = "true"
+    if client_order_id:
+        p["newClientOrderId"] = str(client_order_id)[:36]
+    return _req("/fapi/v1/order", p, method="POST")
+
 def stop_entry(sym,side,stopPrice,qty):
     return _req("/fapi/v1/order",{"symbol":sym,"side":side,"type":"STOP_MARKET",
         "stopPrice":R.fmt_price(stopPrice,sym),"quantity":R.fmt_qty(qty,sym),"workingType":"MARK_PRICE","timeInForce":"GTC"},method="POST")

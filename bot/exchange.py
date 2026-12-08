@@ -47,7 +47,7 @@ _BINANCE_ORDER_REJECTIONS = {
     -1106, -1109, -1110, -1111, -1114, -1115, -1116, -1117, -1118, -1121,
     -1122, -1128, -1130, -1136, -2014, -2015, -2018, -2019, -2021, -2022,
     -2027, -4003, -4004, -4005, -4013, -4014, -4023, -4061, -4062, -4118,
-    -4131, -4142, -4164,
+    -4131, -4142, -4164, -5022,
 }
 
 
@@ -970,6 +970,154 @@ class BinanceAdapter:
         r = self._public_get("/fapi/v1/premiumIndex", {"symbol": sym})
         return float(r["markPrice"])
 
+    def get_all_mark_prices(self) -> dict[str, float]:
+        rows = self._public_get("/fapi/v1/premiumIndex", {})
+        out: dict[str, float] = {}
+        if isinstance(rows, list):
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                sym = str(r.get("symbol") or "").upper()
+                try:
+                    mp = float(r.get("markPrice") or 0.0)
+                except (TypeError, ValueError):
+                    mp = 0.0
+                if sym and math.isfinite(mp) and mp > 0:
+                    out[sym] = mp
+        return out
+
+    def discover_liquid_usdt_perps(
+        self,
+        *,
+        pool_size: int = 80,
+        min_24h_vol: float = 10_000_000.0,
+        min_age_days: int = 90,
+    ) -> list[str]:
+        """Discover active USDT linear perpetuals aged >= min_age_days sorted by 24h quote volume."""
+        stables = {"USDC", "FDUSD", "TUSD", "USDP", "BUSD", "DAI", "USDE", "USDT", "EUR"}
+        info = self._public_get("/fapi/v1/exchangeInfo", {})
+        tickers = self._public_get("/fapi/v1/ticker/24hr", {})
+        vol_by_sym: dict[str, float] = {}
+        if isinstance(tickers, list):
+            for t in tickers:
+                if isinstance(t, dict) and t.get("symbol"):
+                    try:
+                        vol_by_sym[str(t["symbol"]).upper()] = float(t.get("quoteVolume") or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+
+        now_ms = int(time.time() * 1000)
+        cutoff_ms = now_ms - int(min_age_days) * 86_400_000
+        filters_to_install: dict[str, ExchangeFilter] = {}
+        candidates: list[tuple[float, str]] = []
+
+        for s in info.get("symbols") or []:
+            if not isinstance(s, dict):
+                continue
+            if s.get("contractType") != "PERPETUAL" or s.get("status") != "TRADING":
+                continue
+            if str(s.get("quoteAsset") or "").upper() != "USDT":
+                continue
+            base_asset = str(s.get("baseAsset") or "").upper()
+            if base_asset in stables:
+                continue
+            onboard_ms = int(s.get("onboardDate") or 0)
+            if onboard_ms > cutoff_ms:
+                continue
+            sym = str(s.get("symbol") or "").upper()
+            if not sym:
+                continue
+            qv24 = vol_by_sym.get(sym, 0.0)
+            if qv24 < min_24h_vol * 0.5:
+                continue
+            fmap = {f["filterType"]: f for f in s.get("filters") or [] if isinstance(f, dict) and "filterType" in f}
+            pf = fmap.get("PRICE_FILTER") or {}
+            ls = fmap.get("LOT_SIZE") or {}
+            if not pf.get("tickSize") or not ls.get("stepSize"):
+                continue
+            filters_to_install[sym] = ExchangeFilter(
+                symbol=sym,
+                tick=float(pf["tickSize"]),
+                step=float(ls["stepSize"]),
+                min_qty=float(ls.get("minQty") or ls["stepSize"]),
+                min_notional=float((fmap.get("MIN_NOTIONAL") or {}).get("notional") or 5.0),
+                compress_width=infer_compress_width(sym),
+                settle_coin="USDT",
+            )
+            candidates.append((qv24, sym))
+
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        chosen = [sym for _, sym in candidates[: max(1, int(pool_size))]]
+        if chosen:
+            install_symbol_filters({sym: filters_to_install[sym] for sym in chosen})
+        return chosen
+
+    def get_klines_rich(self, sym: str, interval: str = "1h", limit: int = 180) -> list[dict[str, Any]]:
+        """Fetch strictly closed klines including quote asset volume (qv) and taker buy quote volume (tbq)."""
+        rows = self._public_get(
+            "/fapi/v1/klines",
+            {"symbol": sym, "interval": interval, "limit": min(1500, int(limit) + 2)},
+        )
+        now_ms = int(time.time() * 1000)
+        bars: list[dict[str, Any]] = []
+        for row in rows:
+            t = int(row[0])
+            close_t = int(row[6])
+            if close_t >= now_ms:
+                continue
+            bars.append(
+                {
+                    "t": t,
+                    "close_t": close_t,
+                    "o": float(row[1]),
+                    "h": float(row[2]),
+                    "l": float(row[3]),
+                    "c": float(row[4]),
+                    "v": float(row[5]),
+                    "qv": float(row[7]),
+                    "tbq": float(row[10]),
+                }
+            )
+        bars.sort(key=lambda b: b["t"])
+        return bars[-int(limit) :]
+
+    def get_funding_rates(self, sym: str, limit: int = 200) -> list[dict[str, Any]]:
+        rows = self._public_get("/fapi/v1/fundingRate", {"symbol": sym, "limit": min(1000, int(limit))})
+        out: list[dict[str, Any]] = []
+        if isinstance(rows, list):
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                try:
+                    out.append({"ts": int(r["fundingTime"]), "rate": float(r["fundingRate"])})
+                except (KeyError, TypeError, ValueError):
+                    continue
+        out.sort(key=lambda x: x["ts"])
+        return out
+
+    def get_open_interest_hist(self, sym: str, period: str = "1h", limit: int = 12) -> list[dict[str, Any]]:
+        rows = self._public_get(
+            "/futures/data/openInterestHist",
+            {"symbol": sym, "period": period, "limit": min(500, int(limit))},
+        )
+        out: list[dict[str, Any]] = []
+        if isinstance(rows, list):
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                try:
+                    out.append(
+                        {
+                            "ts": int(r["timestamp"]),
+                            "oi": float(r["sumOpenInterest"]),
+                            "oi_val": float(r.get("sumOpenInterestValue") or 0.0),
+                        }
+                    )
+                except (KeyError, TypeError, ValueError):
+                    continue
+        out.sort(key=lambda x: x["ts"])
+        return out
+
     def get_wallet_balance(self, coin: str | None = None) -> dict[str, Any]:
         target = (coin or self.settle_coin).upper()
         acct = self._trade_engine.account()
@@ -1259,6 +1407,69 @@ class BinanceAdapter:
         ok = isinstance(r, dict) and not r.get("ERR") and bool(r.get("orderId"))
         return {"ok": ok, "order_id": str(r.get("orderId") or "") if ok else "", "client_order_id": cid, "error": None if ok else r, "raw": r}
 
+    def place_post_only_entry(
+        self,
+        sym: str,
+        pos_side: str,
+        qty: float,
+        limit_px: float,
+        client_order_id: str,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Place Post-Only (GTX) passive limit entry; never crosses spread as taker."""
+        side = "BUY" if pos_side == "long" else "SELL"
+        cid = str(client_order_id)[:36]
+        r = self._trade_engine.limit_order(
+            sym,
+            side,
+            qty,
+            limit_px,
+            time_in_force="GTX",
+            reduce=False,
+            client_order_id=cid,
+            position_side=self.position_side_str(pos_side),
+        )
+        if isinstance(r, dict) and not r.get("ERR") and bool(r.get("orderId")):
+            st = str(r.get("status") or "").upper()
+            if st in ("CANCELED", "CANCELLED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"):
+                return {
+                    "ok": False,
+                    "post_only_rejected": True,
+                    "order_id": str(r.get("orderId") or ""),
+                    "client_order_id": cid,
+                    "error": {"ERR": 400, "body": {"code": -5022, "msg": f"Post-Only {st}"}},
+                    "raw": r,
+                }
+            return {"ok": True, "order_id": str(r.get("orderId") or ""), "client_order_id": cid, "error": None, "raw": r}
+        body = r.get("body") if isinstance(r, dict) else None
+        is_po_rej = isinstance(body, dict) and body.get("code") == -5022
+        return {"ok": False, "post_only_rejected": is_po_rej, "order_id": "", "client_order_id": cid, "error": r, "raw": r}
+
+    def place_reduce_tp_limit(
+        self,
+        sym: str,
+        pos_side: str,
+        qty: float,
+        limit_px: float,
+        client_order_id: str,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Place reduce-only passive take-profit LIMIT order."""
+        close_side = "SELL" if pos_side == "long" else "BUY"
+        cid = str(client_order_id)[:36]
+        r = self._trade_engine.limit_order(
+            sym,
+            close_side,
+            qty,
+            limit_px,
+            time_in_force="GTC",
+            reduce=True,
+            client_order_id=cid,
+            position_side=self.position_side_str(pos_side),
+        )
+        ok = isinstance(r, dict) and not r.get("ERR") and bool(r.get("orderId"))
+        return {"ok": ok, "order_id": str(r.get("orderId") or "") if ok else "", "client_order_id": cid, "error": None if ok else r, "raw": r}
+
     def place_reduce_stop(self, sym: str, pos_side: str, qty: float, stop_px: float, client_order_id: str) -> dict[str, Any]:
         close_side = "SELL" if pos_side == "long" else "BUY"
         cid = str(client_order_id)[:36]
@@ -1318,6 +1529,7 @@ class PaperAdapter:
         ledger_path: str,
         slippage: float = 0.0002,
         taker_fee: float = 0.0004,
+        maker_fee: float = 0.0002,
         settle_coin: str | None = None,
         initial_wallet: float = 20_000.0,
     ) -> None:
@@ -1326,6 +1538,7 @@ class PaperAdapter:
         self.ledger_path = ledger_path
         self.slippage = float(slippage)
         self.taker_fee = float(taker_fee)
+        self.maker_fee = float(maker_fee)
         self.settle_coin = (settle_coin or getattr(market_adapter, "settle_coin", "USDT")).upper()
         self.initial_wallet = float(initial_wallet)
         self._ledger = self._load_ledger()
@@ -1389,6 +1602,33 @@ class PaperAdapter:
     def get_klines(self, sym: str, interval: str, limit: int = 200) -> list[dict[str, Any]]:
         return self.market.get_klines(sym, interval, limit=limit)
 
+    def get_klines_rich(self, sym: str, interval: str = "1h", limit: int = 180) -> list[dict[str, Any]]:
+        return self.market.get_klines_rich(sym, interval=interval, limit=limit)
+
+    def discover_liquid_usdt_perps(
+        self,
+        *,
+        pool_size: int = 80,
+        min_24h_vol: float = 10_000_000.0,
+        min_age_days: int = 90,
+    ) -> list[str]:
+        return self.market.discover_liquid_usdt_perps(
+            pool_size=pool_size,
+            min_24h_vol=min_24h_vol,
+            min_age_days=min_age_days,
+        )
+
+    def get_funding_rates(self, sym: str, limit: int = 200) -> list[dict[str, Any]]:
+        return self.market.get_funding_rates(sym, limit=limit)
+
+    def get_open_interest_hist(self, sym: str, period: str = "1h", limit: int = 12) -> list[dict[str, Any]]:
+        return self.market.get_open_interest_hist(sym, period=period, limit=limit)
+
+    def get_all_mark_prices(self) -> dict[str, float]:
+        mp = self.market.get_all_mark_prices()
+        self._ledger["marks"].update(mp)
+        return mp
+
     def get_mark_price(self, sym: str) -> float:
         px = self.market.get_mark_price(sym)
         self._ledger["marks"][sym] = float(px)
@@ -1425,7 +1665,35 @@ class PaperAdapter:
                 self._apply_pos_delta(sym, side, qty, fill_px, opening=False)
                 changed = True
 
-        # 2. Check conditional stop_entry orders (if both OCO sides trigger same tick, pick closest)
+        # 2. Check reduce-only passive take-profit limit orders (after protective stops)
+        for o in list(self._ledger["orders"].values()):
+            if o.get("status") != "OPEN" or o.get("kind") != "reduce_tp_limit":
+                continue
+            sym = o["symbol"]
+            side = o["pos_side"]
+            pos_cur = self._ledger["positions"].get(f"{sym}:{side}")
+            if not pos_cur or float(pos_cur.get("qty") or 0.0) <= 0:
+                o["status"] = "CANCELLED"
+                o["updated_ms"] = now_ms
+                changed = True
+                continue
+            mark = marks.get(sym)
+            if mark is None:
+                continue
+            lpx = float(o["limit_price"])
+            hs = float(o.get("half_spread_frac") or 0.0)
+            hit = (mark >= lpx * (1.0 + hs)) if side == "long" else (mark <= lpx * (1.0 - hs))
+            if hit:
+                qty = min(float(o["qty"]), float(pos_cur["qty"]))
+                o["status"] = "FILLED"
+                o["filled_qty"] = qty
+                o["avg_price"] = lpx
+                o["fee"] = round(qty * lpx * self.maker_fee, 8)
+                o["updated_ms"] = now_ms
+                self._apply_pos_delta(sym, side, qty, lpx, opening=False)
+                changed = True
+
+        # 3. Check conditional stop_entry orders (if both OCO sides trigger same tick, pick closest)
         by_sym: dict[str, list[dict[str, Any]]] = {}
         for o in self._ledger["orders"].values():
             if o.get("status") == "OPEN" and o.get("kind") == "stop_entry":
@@ -1454,8 +1722,32 @@ class PaperAdapter:
             win["avg_price"] = fill_px
             win["fee"] = round(qty * fill_px * self.taker_fee, 8)
             win["updated_ms"] = now_ms
-            self._apply_pos_delta(sym, side, qty, fill_px, opening=True)
+            lev = int((self._ledger.get("leverages") or {}).get(sym) or R.FIXED_LEVERAGE)
+            self._apply_pos_delta(sym, side, qty, fill_px, opening=True, leverage=lev)
             changed = True
+
+        # 4. Check resting Post-Only (GTX) passive limit entries (require spread penetration)
+        for o in list(self._ledger["orders"].values()):
+            if o.get("status") != "OPEN" or o.get("kind") != "post_only_entry":
+                continue
+            sym = o["symbol"]
+            mark = marks.get(sym)
+            if mark is None:
+                continue
+            lpx = float(o["limit_price"])
+            hs = float(o.get("half_spread_frac") or 0.0003)
+            side = o["pos_side"]
+            hit = (mark <= lpx * (1.0 - hs)) if side == "long" else (mark >= lpx * (1.0 + hs))
+            if hit:
+                qty = float(o["qty"])
+                o["status"] = "FILLED"
+                o["filled_qty"] = qty
+                o["avg_price"] = lpx
+                o["fee"] = round(qty * lpx * self.maker_fee, 8)
+                o["updated_ms"] = now_ms
+                lev = int((self._ledger.get("leverages") or {}).get(sym) or R.FIXED_LEVERAGE)
+                self._apply_pos_delta(sym, side, qty, lpx, opening=True, leverage=lev)
+                changed = True
 
         if changed:
             self._save_ledger()
@@ -1516,8 +1808,57 @@ class PaperAdapter:
             win["avg_price"] = fill_px
             win["fee"] = round(qty * fill_px * self.taker_fee, 8)
             win["updated_ms"] = bar_close_ms
-            self._apply_pos_delta(sym, side, qty, fill_px, opening=True)
+            lev = int((self._ledger.get("leverages") or {}).get(sym) or R.FIXED_LEVERAGE)
+            self._apply_pos_delta(sym, side, qty, fill_px, opening=True, leverage=lev)
             changed = True
+
+        # Check reduce_tp_limit orders created strictly before this bar opened
+        bar_open_ms = int(bar.get("t") or (bar_close_ms - 3_600_000 + 1))
+        for o in list(self._ledger["orders"].values()):
+            if o.get("status") != "OPEN" or o.get("symbol") != sym or o.get("kind") != "reduce_tp_limit":
+                continue
+            if int(o.get("created_ms") or 0) >= bar_open_ms:
+                continue
+            side = o["pos_side"]
+            pos_cur = self._ledger["positions"].get(f"{sym}:{side}")
+            if not pos_cur or float(pos_cur.get("qty") or 0.0) <= 0:
+                o["status"] = "CANCELLED"
+                o["updated_ms"] = bar_close_ms
+                changed = True
+                continue
+            lpx = float(o["limit_price"])
+            hs = float(o.get("half_spread_frac") or 0.0)
+            hit = (bar_hi >= lpx * (1.0 + hs)) if side == "long" else (bar_lo <= lpx * (1.0 - hs))
+            if hit:
+                qty = min(float(o["qty"]), float(pos_cur["qty"]))
+                o["status"] = "FILLED"
+                o["filled_qty"] = qty
+                o["avg_price"] = lpx
+                o["fee"] = round(qty * lpx * self.maker_fee, 8)
+                o["updated_ms"] = bar_close_ms
+                self._apply_pos_delta(sym, side, qty, lpx, opening=False)
+                changed = True
+
+        # Check resting Post-Only entries created strictly before this bar closed
+        for o in list(self._ledger["orders"].values()):
+            if o.get("status") != "OPEN" or o.get("symbol") != sym or o.get("kind") != "post_only_entry":
+                continue
+            if int(o.get("created_ms") or 0) >= bar_close_ms:
+                continue
+            lpx = float(o["limit_price"])
+            hs = float(o.get("half_spread_frac") or 0.0003)
+            side = o["pos_side"]
+            hit = (bar_lo <= lpx * (1.0 - hs)) if side == "long" else (bar_hi >= lpx * (1.0 + hs))
+            if hit:
+                qty = float(o["qty"])
+                o["status"] = "FILLED"
+                o["filled_qty"] = qty
+                o["avg_price"] = lpx
+                o["fee"] = round(qty * lpx * self.maker_fee, 8)
+                o["updated_ms"] = bar_close_ms
+                lev = int((self._ledger.get("leverages") or {}).get(sym) or R.FIXED_LEVERAGE)
+                self._apply_pos_delta(sym, side, qty, lpx, opening=True, leverage=lev)
+                changed = True
 
         if changed:
             self._save_ledger()
@@ -1531,6 +1872,10 @@ class PaperAdapter:
     def ensure_symbol_setup(
         self, sym: str, leverage: int, hedge_mode: bool | None = None, isolate_margin: bool = True,
     ) -> dict[str, Any]:
+        levs = self._ledger.setdefault("leverages", {})
+        if levs.get(sym) != int(leverage):
+            levs[sym] = int(leverage)
+            self._save_ledger()
         return {"symbol": sym, "mode": "paper_hedge", "mode_ok": True, "leverage": int(leverage)}
 
     def get_positions(self, symbols: tuple[str, ...] | list[str] | None = None) -> list[dict[str, Any]]:
@@ -1641,6 +1986,96 @@ class PaperAdapter:
             "kind": "reduce_stop",
             "qty": float(R.fmt_qty(qty, sym)),
             "trigger_price": float(R.fmt_price(stop_px, sym)),
+            "filled_qty": 0.0,
+            "avg_price": 0.0,
+            "fee": 0.0,
+            "reduce_only": True,
+            "created_ms": now_ms,
+            "updated_ms": now_ms,
+        }
+        self._save_ledger()
+        return {"ok": True, "order_id": oid, "client_order_id": cid}
+
+    def place_post_only_entry(
+        self,
+        sym: str,
+        pos_side: str,
+        qty: float,
+        limit_px: float,
+        client_order_id: str,
+        *,
+        half_spread_frac: float = 0.0003,
+    ) -> dict[str, Any]:
+        """Simulate GTX Post-Only passive entry: reject if crossing current mark, else rest in book."""
+        cid = str(client_order_id)[:36]
+        if cid in self._ledger["orders"]:
+            o = self._ledger["orders"][cid]
+            return {"ok": True, "order_id": o["order_id"], "client_order_id": cid}
+        lpx = float(R.fmt_price(limit_px, sym))
+        q = float(R.fmt_qty(qty, sym))
+        mark = self._ledger["marks"].get(sym)
+        if mark is not None and mark > 0:
+            crosses = (pos_side == "long" and lpx >= float(mark)) or (pos_side == "short" and lpx <= float(mark))
+            if crosses:
+                return {
+                    "ok": False,
+                    "post_only_rejected": True,
+                    "order_id": "",
+                    "client_order_id": cid,
+                    "error": {"ERR": 400, "body": {"code": -5022, "msg": "Post-Only would cross mark"}},
+                }
+        oid = self._next_oid()
+        now_ms = int(time.time() * 1000)
+        self._ledger["orders"][cid] = {
+            "status": "OPEN",
+            "order_id": oid,
+            "client_order_id": cid,
+            "symbol": sym,
+            "pos_side": pos_side,
+            "kind": "post_only_entry",
+            "qty": q,
+            "limit_price": lpx,
+            "trigger_price": lpx,
+            "half_spread_frac": float(max(0.0, half_spread_frac)),
+            "filled_qty": 0.0,
+            "avg_price": 0.0,
+            "fee": 0.0,
+            "reduce_only": False,
+            "created_ms": now_ms,
+            "updated_ms": now_ms,
+        }
+        self._save_ledger()
+        return {"ok": True, "order_id": oid, "client_order_id": cid}
+
+    def place_reduce_tp_limit(
+        self,
+        sym: str,
+        pos_side: str,
+        qty: float,
+        limit_px: float,
+        client_order_id: str,
+        *,
+        half_spread_frac: float = 0.00015,
+    ) -> dict[str, Any]:
+        cid = str(client_order_id)[:36]
+        if cid in self._ledger["orders"]:
+            o = self._ledger["orders"][cid]
+            return {"ok": True, "order_id": o["order_id"], "client_order_id": cid}
+        lpx = float(R.fmt_price(limit_px, sym))
+        q = float(R.fmt_qty(qty, sym))
+        oid = self._next_oid()
+        now_ms = int(time.time() * 1000)
+        self._ledger["orders"][cid] = {
+            "status": "OPEN",
+            "order_id": oid,
+            "client_order_id": cid,
+            "symbol": sym,
+            "pos_side": pos_side,
+            "kind": "reduce_tp_limit",
+            "qty": q,
+            "limit_price": lpx,
+            "trigger_price": lpx,
+            "half_spread_frac": float(max(0.0, half_spread_frac)),
             "filled_qty": 0.0,
             "avg_price": 0.0,
             "fee": 0.0,
@@ -1799,5 +2234,68 @@ def build_adapter(
             taker_fee=float(cfg.get("PAPER_TAKER_FEE") or 0.0004),
             settle_coin=getattr(base_adapter, "settle_coin", "USDT"),
             initial_wallet=float(cfg.get("TWOBOOK_INIT_EQUITY_PER_BOOK") or 10_000.0) * 2.0,
+        )
+    return base_adapter
+
+
+def validate_h3_trade_target(
+    env: dict[str, str] | None = None,
+    *,
+    paper: bool = False,
+    dry_run: bool = False,
+) -> None:
+    """Validate dedicated H3 Binance USDS-M target & block accidental mainnet launches."""
+    if paper:
+        return
+    cfg = load_dotenv() if env is None else env
+    h3_cfg = dict(cfg)
+    if cfg.get("H3_BASE"):
+        h3_cfg["BASE"] = cfg["H3_BASE"]
+    _checked_trade_base(h3_cfg, "binance", read_only=dry_run)
+    key = str(cfg.get("H3_BINANCE_API_KEY") or cfg.get("BINANCE_API_KEY") or "").strip()
+    sec = str(cfg.get("H3_BINANCE_API_SECRET") or cfg.get("BINANCE_API_SECRET") or "").strip()
+    if not dry_run and (not key or not sec):
+        raise RuntimeError(
+            "Missing API credentials (H3_BINANCE_API_KEY / H3_BINANCE_API_SECRET) for H3 non-paper mode. "
+            "Configure config/.env or pass --paper / --dry-run."
+        )
+
+
+def build_h3_adapter(
+    env: dict[str, str] | None = None,
+    *,
+    paper: bool = False,
+    dry_run: bool = False,
+    ledger_path: str | None = None,
+    init_equity: float = 50_000.0,
+) -> BinanceAdapter | PaperAdapter:
+    """Factory building Binance USDS-M adapter (or PaperAdapter) dedicated to H3 cross-sectional book."""
+    cfg = load_dotenv() if env is None else env
+    read_only = paper or dry_run
+    h3_cfg = dict(cfg)
+    if cfg.get("H3_BASE"):
+        h3_cfg["BASE"] = cfg["H3_BASE"]
+    trade_base = _checked_trade_base(h3_cfg, "binance", read_only=read_only)
+    key = "" if read_only else str(cfg.get("H3_BINANCE_API_KEY") or cfg.get("BINANCE_API_KEY") or "").strip()
+    sec = "" if read_only else str(cfg.get("H3_BINANCE_API_SECRET") or cfg.get("BINANCE_API_SECRET") or "").strip()
+    base_adapter = BinanceAdapter(
+        api_key=key,
+        api_secret=sec,
+        trade_base=trade_base,
+        market_base=cfg.get("BINANCE_MARKET_BASE") or None,
+        settle_coin="USDT",
+        hedge_mode=str(cfg.get("H3_HEDGE_MODE") or "true").lower() not in ("0", "false", "no"),
+        public_only=read_only,
+        backoff_path=cfg.get("PAPER_BACKOFF_PATH"),
+    )
+    if paper:
+        return PaperAdapter(
+            base_adapter,
+            ledger_path=ledger_path or os.path.join(RUNTIME_DIR, "h3_paper_ledger.json"),
+            slippage=float(cfg.get("H3_PAPER_SLIPPAGE") or 0.0003),
+            taker_fee=float(cfg.get("H3_PAPER_TAKER_FEE") or 0.0005),
+            maker_fee=float(cfg.get("H3_PAPER_MAKER_FEE") or 0.0002),
+            settle_coin="USDT",
+            initial_wallet=float(init_equity),
         )
     return base_adapter

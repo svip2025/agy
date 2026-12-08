@@ -15,10 +15,12 @@
 
 ```text
 agy/
-├── bot/            # 策略、风控、交易所适配与双账本实盘守护进程
+├── bot/            # 策略、风控、交易所适配与多账本实盘守护进程
 │   ├── e0_b4.py          # E0 压缩突破 + B4 慢趋势核心信号与跟踪止损规则
+│   ├── h3_exhaustion.py  # Book C · 1H PIT Top-50 极端费率拥挤反转与波动率动态杠杆封顶
 │   ├── sizing.py         # 净值复利、分账本回撤刹车（A4）、阶梯降杠杆与金库锁利
-│   ├── twobook_daemon.py # 双账本前推守护进程（多实例隔离、B4 老恶魔滚仓、幂等成交对账）
+│   ├── twobook_daemon.py # E0+B4 双账本前推守护进程（多实例隔离、B4 老恶魔滚仓、幂等成交对账）
+│   ├── h3_daemon.py      # Book C · H3 独立前推/纸面守护进程（整点截面共享缓存、Post-Only 排队模拟）
 │   ├── exchange.py       # Bybit v5 / Binance Futures / PaperAdapter 统一适配层
 │   ├── rules.py          # 共享 tick/step 取整、压缩检测与风险计算原语
 │   ├── statefile.py      # 原子写盘与 .bak 崩溃恢复
@@ -68,6 +70,12 @@ agy/
 
 # 一键横向查看所有实例实时权益、槽位与回撤
 python3 -m bot.twobook_daemon --compare
+
+# Book C · 1H H3 极端费率拥挤反转（PIT Top-50 + Post-Only 0.20 ATR + 1/5 逐仓槽位 1x vs x3 纸面对照）
+./scripts/start_h3.sh --paper --max-leverage 1 --init-equity 50000 --sizing-preset aggressive --tag paper1x
+./scripts/start_h3.sh --paper --max-leverage 3 --init-equity 50000 --sizing-preset aggressive --tag paper3x
+python3 -m bot.h3_daemon --compare
+python3 -m bot.h3_daemon --scan-once
 ```
 
 常驻进程与日志轮转模板见 `config/systemd/` 与 `config/logrotate.example`。

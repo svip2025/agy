@@ -46,6 +46,10 @@ SAFE_CONFIG_ENV_KEYS = (
     "BINANCE_HEDGE_MODE",
     "PAPER_WEIGHT_LIMIT_1M",
     "PAPER_WEIGHT_SOFT_1M",
+    "H3_PAPER",
+    "H3_DRY_RUN",
+    "H3_BASE",
+    "H3_HEDGE_MODE",
 )
 
 _SUMMARY_CACHE: dict[str, tuple[float, int, dict[str, Any]]] = {}
@@ -241,6 +245,94 @@ def discover_twobook_instances(runtime_dir: str = RUNTIME_DIR) -> list[str]:
     if "twobook" in found:
         return ["twobook"] + ordered
     return ordered
+
+
+def discover_h3_instances(runtime_dir: str = RUNTIME_DIR) -> list[str]:
+    """Discover 'h3' and any tagged 'h3_<tag>' instances under runtime/."""
+    found: set[str] = set()
+    if os.path.isdir(runtime_dir):
+        for name in os.listdir(runtime_dir):
+            if not name.startswith("h3"):
+                continue
+            for suf in ("_heartbeat.json", "_state.json.bak", "_state.json"):
+                if name.endswith(suf):
+                    prefix = name[: -len(suf)]
+                    if prefix == "h3" or (
+                        prefix.startswith("h3_")
+                        and len(prefix) > len("h3_")
+                        and prefix != "h3_hourly_scan"
+                    ):
+                        found.add(prefix)
+                    break
+    ordered = sorted(p for p in found if p != "h3")
+    if "h3" in found:
+        return ["h3"] + ordered
+    return ordered
+
+
+def _parse_h3_heartbeat(
+    runtime_dir: str,
+    now_ts: float,
+    stale_sec: int,
+    *,
+    prefix: str = "h3",
+) -> dict[str, Any]:
+    hb_name = f"{prefix}_heartbeat.json"
+    hb_path = os.path.join(runtime_dir, hb_name)
+    tag = prefix[len("h3_") :] if prefix.startswith("h3_") else "default"
+    data, err = _read_json_safe(hb_path)
+    if not isinstance(data, dict):
+        return {
+            "id": prefix,
+            "tag": tag,
+            "kind": "h3",
+            "status": "offline",
+            "source": None,
+            "time": None,
+            "age_sec": None,
+            "uptime_sec": None,
+            "ticks": None,
+            "exchange": None,
+            "dry_run": None,
+            "max_leverage": None,
+            "top_n": None,
+            "symbols": [],
+            "sizing_preset": None,
+            "last_error": err or "",
+            "payload": None,
+        }
+    ts = _parse_iso_ts(data.get("time"))
+    if ts is None:
+        try:
+            ts = os.path.getmtime(hb_path)
+        except OSError:
+            ts = 0.0
+    age = max(0.0, now_ts - ts)
+    if age <= stale_sec:
+        status = "online"
+    elif age <= stale_sec * 3:
+        status = "stale"
+    else:
+        status = "offline"
+    return {
+        "id": prefix,
+        "tag": tag,
+        "kind": "h3",
+        "status": status,
+        "source": hb_name,
+        "time": data.get("time"),
+        "age_sec": round(age, 1),
+        "uptime_sec": data.get("uptime_sec"),
+        "ticks": data.get("ticks"),
+        "exchange": data.get("exchange"),
+        "dry_run": data.get("dry_run"),
+        "max_leverage": data.get("max_leverage"),
+        "top_n": data.get("top_n"),
+        "symbols": data.get("symbols") or [],
+        "sizing_preset": data.get("sizing_preset"),
+        "last_error": data.get("last_error") or "",
+        "payload": data,
+    }
 
 
 def _parse_twobook_heartbeat(
@@ -542,6 +634,8 @@ def get_system_status(
     tb_prefixes = discover_twobook_instances(runtime_dir)
     tb_hbs = [_parse_twobook_heartbeat(runtime_dir, now_ts, stale_sec, prefix=p) for p in tb_prefixes]
     twobook_hb = next((h for h in tb_hbs if h["id"] == "twobook"), tb_hbs[0])
+    h3_prefixes = discover_h3_instances(runtime_dir)
+    h3_hbs = [_parse_h3_heartbeat(runtime_dir, now_ts, stale_sec, prefix=p) for p in h3_prefixes]
     backoffs = _read_backoffs(runtime_dir, now_ts)
     notify = _read_notify_status(runtime_dir, config_dir)
     logs = list_log_files(runtime_dir)
@@ -558,8 +652,9 @@ def get_system_status(
     kline_files = sorted(f for f in os.listdir(klines_dir) if f.endswith(".json")) if os.path.isdir(klines_dir) else []
 
     active_backoff = any(b["active"] for b in backoffs)
-    any_online = any(p["status"] == "online" for p in tb_hbs)
-    any_stale = any(p["status"] == "stale" for p in tb_hbs)
+    all_hbs = tb_hbs + h3_hbs
+    any_online = any(p["status"] == "online" for p in all_hbs)
+    any_stale = any(p["status"] == "stale" for p in all_hbs)
 
     show_backtests = (not hide_backtests) if hide_backtests is not None else (run_count > 0)
 
@@ -569,10 +664,12 @@ def get_system_status(
         "overall": "backoff" if active_backoff else ("online" if any_online else ("stale" if any_stale else "idle")),
         "features": {
             "backtests": bool(show_backtests),
+            "h3": bool(h3_prefixes),
         },
         "processes": {
             "twobook": {k: v for k, v in twobook_hb.items() if k != "payload"},
             "twobook_instances": [{k: v for k, v in h.items() if k != "payload"} for h in tb_hbs],
+            "h3_instances": [{k: v for k, v in h.items() if k != "payload"} for h in h3_hbs],
         },
         "backoffs": backoffs,
         "notify": notify,
@@ -1004,6 +1101,312 @@ def get_live_equity_series(
                 max_points=max_points,
             )
         )
+    return {
+        "server_time": _now_iso(),
+        "range": range_key,
+        "instances": series,
+    }
+
+
+def _enrich_h3_book(book_state: dict[str, Any], hb_book: dict[str, Any] | None, marks: dict[str, float]) -> dict[str, Any]:
+    positions: list[dict[str, Any]] = []
+    total_unrealized = 0.0
+    for pos_key, pos in (book_state.get("positions") or {}).items():
+        if not isinstance(pos, dict):
+            continue
+        sym = str(pos.get("symbol") or pos_key)
+        side = pos.get("side", "long")
+        entry = float(pos.get("entry") or 0.0)
+        qty = float(pos.get("qty") or 0.0)
+        mark = marks.get(sym) if marks.get(sym) is not None else pos.get("last_mark")
+        if mark is not None and float(mark) > 0 and entry > 0:
+            m_f = float(mark)
+            unreal = (entry - m_f) * qty if side == "short" else (m_f - entry) * qty
+            total_unrealized += unreal
+            init_sl = pos.get("initial_sl") or pos.get("sl")
+            r_mult = None
+            if init_sl is not None:
+                r_dist = abs(entry - float(init_sl))
+                if r_dist > 0:
+                    signed_move = (entry - m_f) if side == "short" else (m_f - entry)
+                    r_mult = round(signed_move / r_dist, 3)
+        else:
+            m_f = None
+            unreal = None
+            r_mult = None
+        positions.append(
+            {
+                "pos_key": pos_key,
+                "symbol": sym,
+                "tranche": pos.get("tranche") or "H3",
+                "tag": pos.get("tag"),
+                "pit_rank": pos.get("pit_rank"),
+                "side": side,
+                "entry": entry,
+                "mark": m_f,
+                "qty": qty,
+                "leverage": pos.get("leverage"),
+                "margin_usdt": pos.get("margin_usdt"),
+                "sl": pos.get("sl"),
+                "tp": pos.get("tp"),
+                "opened_ms": pos.get("opened_ms"),
+                "time_barrier_ms": pos.get("time_barrier_ms"),
+                "entry_fee": pos.get("entry_fee"),
+                "funding_pnl": round(float(pos.get("funding_pnl") or 0.0), 4),
+                "unrealized_pnl": round(unreal, 4) if unreal is not None else None,
+                "r_multiple": r_mult,
+            }
+        )
+
+    pending_list: list[dict[str, Any]] = []
+    for sym, order in (book_state.get("pending") or {}).items():
+        if not isinstance(order, dict):
+            continue
+        pending_list.append(
+            {
+                "symbol": sym,
+                "side": order.get("side"),
+                "tag": order.get("tag"),
+                "pit_rank": order.get("pit_rank"),
+                "limit_px": order.get("limit_px"),
+                "sl_px": order.get("sl_px"),
+                "tp_px": order.get("tp_px"),
+                "qty": order.get("qty"),
+                "leverage": order.get("leverage"),
+                "margin_usdt": order.get("margin_usdt"),
+                "notional_usdt": order.get("notional_usdt"),
+                "funding_z": order.get("funding_z"),
+                "ret12_z": order.get("ret12_z"),
+                "created_ms": order.get("created_ms"),
+                "expires_ms": order.get("expires_ms"),
+                "order_id": order.get("order_id") or order.get("cid"),
+            }
+        )
+
+    wallet = float(book_state.get("wallet") or 0.0)
+    starting = float(book_state.get("starting_equity") or 50_000.0)
+    equity = (
+        float(hb_book["equity"])
+        if isinstance(hb_book, dict) and hb_book.get("equity") is not None
+        else (wallet + total_unrealized)
+    )
+    sizing = book_state.get("sizing") or {}
+    vault = float(sizing.get("vault_reserved") or 0.0)
+    trade_count = int(book_state.get("trade_count") or 0)
+    wins = int(book_state.get("wins") or 0)
+    stats = dict(book_state.get("stats") or {})
+    att = int(stats.get("maker_attempted") or 0)
+    fil = int(stats.get("maker_filled") or 0)
+    stats["fill_rate"] = round(fil / att, 4) if att > 0 else None
+
+    return {
+        "book": "H3",
+        "starting_equity": starting,
+        "wallet": round(wallet, 4),
+        "equity": round(equity, 4),
+        "unrealized_pnl": round(equity - wallet, 4),
+        "realized_pnl": round(float(book_state.get("realized_pnl") or 0.0), 4),
+        "funding_pnl": round(float(book_state.get("funding_pnl") or 0.0), 4),
+        "fees_paid": round(float(book_state.get("fees_paid") or 0.0), 4),
+        "vault_reserved": round(vault, 4),
+        "total_with_vault": round(equity + vault, 4),
+        "return_pct": round((equity + vault - starting) / starting, 6) if starting > 0 else 0.0,
+        "peak_equity": round(float(sizing.get("peak_equity") or starting), 4),
+        "slot_usdc": round(float(sizing.get("last_slot_usdc") or 0.0), 2),
+        "drawdown_pct": round(float(sizing.get("last_drawdown_pct") or 0.0), 4),
+        "brake_mult": float(sizing.get("last_brake_mult") or 1.0),
+        "trade_count": trade_count,
+        "wins": wins,
+        "win_rate": round(wins / trade_count, 4) if trade_count > 0 else 0.0,
+        "stats": stats,
+        "positions": positions,
+        "pending": pending_list,
+        "last_1h_close_ms": book_state.get("last_1h_close_ms") or 0,
+    }
+
+
+def _load_h3_instance(runtime_dir: str, prefix: str, now_ts: float) -> dict[str, Any]:
+    tag = prefix[len("h3_") :] if prefix.startswith("h3_") else "default"
+    st_data, st_meta = _read_state_with_bak(os.path.join(runtime_dir, f"{prefix}_state.json"))
+    hb = _parse_h3_heartbeat(runtime_dir, now_ts, STALE_HEARTBEAT_SEC, prefix=prefix)
+    trades = _read_jsonl_tail(os.path.join(runtime_dir, f"{prefix}_trades.jsonl"), limit=300)
+
+    out: dict[str, Any] = {
+        "id": prefix,
+        "tag": tag,
+        "available": st_data is not None,
+        "meta": st_meta,
+        "heartbeat": {k: v for k, v in hb.items() if k != "payload"},
+        "trades": trades[::-1],
+    }
+    if isinstance(st_data, dict):
+        hb_payload = hb.get("payload") or {}
+        marks = hb_payload.get("marks") if isinstance(hb_payload.get("marks"), dict) else {}
+        h3_book = _enrich_h3_book(st_data.get("h3") or {}, hb_payload.get("h3"), marks)
+        out.update(
+            {
+                "version": st_data.get("version"),
+                "exchange": st_data.get("exchange"),
+                "sizing_preset": st_data.get("sizing_preset"),
+                "sizing_config": st_data.get("sizing_config") or {},
+                "max_leverage": st_data.get("max_leverage") or 1,
+                "max_slots": st_data.get("max_slots") or 5,
+                "top_n": st_data.get("top_n") or 50,
+                "min_24h_vol": st_data.get("min_24h_vol") or 10_000_000.0,
+                "max_slot_loss_pct": st_data.get("max_slot_loss_pct"),
+                "created_at": st_data.get("created_at"),
+                "updated_at": st_data.get("updated_at"),
+                "marks": marks,
+                "last_scan": st_data.get("last_scan"),
+                "h3": h3_book,
+            }
+        )
+    return out
+
+
+def get_h3_live_data(runtime_dir: str = RUNTIME_DIR) -> dict[str, Any]:
+    now_ts = time.time()
+    prefixes = discover_h3_instances(runtime_dir)
+    instances = [_load_h3_instance(runtime_dir, p, now_ts) for p in prefixes]
+    scan_cached, _ = _read_json_safe(os.path.join(runtime_dir, "h3_hourly_scan.json"))
+    hourly_scan = None
+    if isinstance(scan_cached, dict) and scan_cached.get("bar_close_ms"):
+        hourly_scan = {
+            "fetched_at": scan_cached.get("fetched_at"),
+            "bar_open_ms": scan_cached.get("bar_open_ms"),
+            "bar_close_ms": scan_cached.get("bar_close_ms"),
+            "universe_count": scan_cached.get("universe_count", 0),
+            "pit_eligible_count": scan_cached.get("pit_eligible_count", 0),
+            "all_triggered_count": scan_cached.get("all_triggered_count", 0),
+            "signals": scan_cached.get("signals") or [],
+            "radar": (scan_cached.get("radar") or [])[:15],
+        }
+    elif instances:
+        for inst in instances:
+            if isinstance(inst.get("last_scan"), dict):
+                hourly_scan = inst["last_scan"]
+                break
+
+    return {
+        "server_time": _now_iso(),
+        "h3_instances": instances,
+        "hourly_scan": hourly_scan,
+    }
+
+
+def get_h3_equity_series(
+    *,
+    runtime_dir: str = RUNTIME_DIR,
+    instance_id: str | None = None,
+    range_key: str = "all",
+    max_points: int = 500,
+) -> dict[str, Any]:
+    now_ts = time.time()
+    now_ms = int(now_ts * 1000)
+    prefixes = discover_h3_instances(runtime_dir)
+    if instance_id and instance_id != "all":
+        prefixes = [p for p in prefixes if p == instance_id]
+
+    series: list[dict[str, Any]] = []
+    win_map = {"24h": 86_400_000, "7d": 7 * 86_400_000, "30d": 30 * 86_400_000}
+    win_ms = win_map.get(str(range_key or "all").lower())
+
+    for p in prefixes:
+        inst = _load_h3_instance(runtime_dir, p, now_ts)
+        if not inst.get("available") or not inst.get("h3"):
+            continue
+        bk = inst["h3"]
+        tot_start = float(bk.get("starting_equity") or 50_000.0)
+        eq_file = os.path.join(runtime_dir, f"{p}_equity.jsonl")
+        raw_rows = _read_jsonl_tail(eq_file, limit=25_000)
+        points: list[dict[str, Any]] = []
+        created_ts = _parse_iso_ts(inst.get("created_at"))
+        created_ms = int(created_ts * 1000) if created_ts else None
+
+        for r in raw_rows:
+            ms = r.get("ms")
+            if ms is None:
+                ts = _parse_iso_ts(r.get("t"))
+                ms = int(ts * 1000) if ts else None
+            if ms is None:
+                continue
+            vlt = float(r.get("vault") or 0.0)
+            eq = float(r.get("equity") if r.get("equity") is not None else tot_start)
+            wal = float(r.get("wallet") if r.get("wallet") is not None else eq)
+            tot_eq = float(r.get("total_eq") if r.get("total_eq") is not None else (eq + vlt))
+            points.append(
+                {
+                    "ms": int(ms),
+                    "t": r.get("t") or dt.datetime.fromtimestamp(int(ms) / 1000).astimezone().isoformat(timespec="seconds"),
+                    "wallet": round(wal, 4),
+                    "equity": round(eq, 4),
+                    "vault": round(vlt, 4),
+                    "total_eq": round(tot_eq, 4),
+                    "open_pos": int(r.get("open_pos") or 0),
+                }
+            )
+
+        if created_ms is not None and (not points or points[0]["ms"] - created_ms > 60_000):
+            points.insert(
+                0,
+                {
+                    "ms": created_ms,
+                    "t": inst.get("created_at"),
+                    "wallet": round(tot_start, 4),
+                    "equity": round(tot_start, 4),
+                    "vault": 0.0,
+                    "total_eq": round(tot_start, 4),
+                    "open_pos": 0,
+                },
+            )
+
+        hb = inst.get("heartbeat") or {}
+        live_ts = _parse_iso_ts(hb.get("time") or inst.get("updated_at"))
+        live_ms = int(live_ts * 1000) if live_ts else now_ms
+        if not points or live_ms > points[-1]["ms"]:
+            points.append(
+                {
+                    "ms": live_ms,
+                    "t": hb.get("time") or inst.get("updated_at") or _now_iso(),
+                    "wallet": round(float(bk.get("wallet") or tot_start), 4),
+                    "equity": round(float(bk.get("equity") or tot_start), 4),
+                    "vault": round(float(bk.get("vault_reserved") or 0.0), 4),
+                    "total_eq": round(float(bk.get("total_with_vault") or tot_start), 4),
+                    "open_pos": len(bk.get("positions") or []),
+                }
+            )
+
+        points.sort(key=lambda x: x["ms"])
+        peak = None
+        for pt in points:
+            te = pt["total_eq"]
+            if peak is None or te > peak:
+                peak = te
+            pt["dd_pct"] = round(((te - peak) / peak) if peak and peak > 0 else 0.0, 6)
+            pt["ret_pct"] = round(((te - tot_start) / tot_start) if tot_start > 0 else 0.0, 6)
+
+        if win_ms and points:
+            cutoff = now_ms - win_ms
+            in_win = [pt for pt in points if pt["ms"] >= cutoff]
+            before = [pt for pt in points if pt["ms"] < cutoff]
+            if before and len(in_win) < len(points):
+                in_win.insert(0, before[-1])
+            points = in_win if in_win else points[-2:]
+
+        sampled = _downsample_live_points(points, max_points=max_points)
+        series.append(
+            {
+                "id": p,
+                "tag": inst.get("tag") or "default",
+                "max_leverage": inst.get("max_leverage") or 1,
+                "exchange": inst.get("exchange") or "",
+                "sizing_preset": inst.get("sizing_preset") or "",
+                "starting_equity": round(tot_start, 4),
+                "total_points": len(points),
+                "points": sampled,
+            }
+        )
+
     return {
         "server_time": _now_iso(),
         "range": range_key,

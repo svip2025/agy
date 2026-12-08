@@ -39,6 +39,11 @@
           <span class="nav-label">方案对比</span>
           <span class="nav-badge muted" id="nav-badge-schemes">0</span>
         </button>
+        <button class="nav-item" data-view="h3" id="nav-item-h3" style="display:none;">
+          <span class="nav-icon">◎</span>
+          <span class="nav-label">H3 拥挤反转</span>
+          <span class="nav-badge muted" id="nav-badge-h3">0</span>
+        </button>
         <button class="nav-item" data-view="logs">
           <span class="nav-icon">▤</span>
           <span class="nav-label">实时日志流</span>
@@ -495,6 +500,82 @@
             </div>
           </div>
         </section>
+
+        <!-- VIEW 6: BOOK C - H3 CROWDED EXHAUSTION -->
+        <section class="view" id="view-h3">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Book C · 1H H3 极端费率拥挤反转（1x vs x3 纸面对照）</h2>
+                <span class="panel-sub" id="h3-cmp-sub">PIT Top-50 · Post-Only Maker (0.20 ATR) · 1/5 逐仓槽位</span>
+              </div>
+              <div class="panel-actions chart-toolbar">
+                <div class="chip-group" id="h3-chart-mode">
+                  <button class="chip active" data-mode="ret">收益率%</button>
+                  <button class="chip" data-mode="equity">总权益</button>
+                </div>
+                <div class="chip-group" id="h3-chart-range">
+                  <button class="chip" data-range="24h">24H</button>
+                  <button class="chip" data-range="7d">7D</button>
+                  <button class="chip" data-range="30d">30D</button>
+                  <button class="chip active" data-range="all">全部</button>
+                </div>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="chart-header-row">
+                <span class="chart-title" id="h3-chart-legend">1x vs x3 净值曲线对比</span>
+                <span class="chart-hint mono" id="h3-hover-info">悬停或滑动查看对比</span>
+              </div>
+              <div class="chart-box chart-md">
+                <canvas id="canvas-h3-equity"></canvas>
+              </div>
+              <div id="h3-instances-table" class="table-wrap mt-8"></div>
+            </div>
+          </div>
+
+          <div class="grid grid-2">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>在持仓位（1.5 ATR 止损 / 3.0 ATR 止盈 / 12H 屏障）</h2>
+                  <span class="panel-sub" id="h3-pos-sub">实时浮盈、R 倍数与资金费收支</span>
+                </div>
+              </div>
+              <div class="panel-body table-wrap" id="h3-positions-table"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>排队中 Post-Only 被动限价单（1H 过期自动撤单）</h2>
+                  <span class="panel-sub" id="h3-pend-sub">0.20 ATR 回踩限价与半点差穿透保护</span>
+                </div>
+              </div>
+              <div class="panel-body table-wrap" id="h3-pending-table"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>最新整点 PIT Top-50 截面资金费率拥挤度雷达</h2>
+                <span class="panel-sub" id="h3-radar-sub">每小时整点收盘扫描全市场活跃 USDT 永续</span>
+              </div>
+            </div>
+            <div class="panel-body table-wrap" id="h3-radar-table"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>H3 历史平仓流水</h2>
+                <span class="panel-sub" id="h3-trades-sub">聚合全部 H3 实例平仓记录</span>
+              </div>
+            </div>
+            <div class="panel-body table-wrap" id="h3-trades-table"></div>
+          </div>
+        </section>
       </main>
     </div>
   </div>
@@ -515,6 +596,11 @@
       <span class="m-tab-ico">◫</span>
       <span class="m-tab-lbl">对比</span>
       <span class="m-tab-cnt" id="m-badge-schemes">0</span>
+    </button>
+    <button class="m-tab" data-view="h3" id="m-tab-h3" style="display:none;">
+      <span class="m-tab-ico">◎</span>
+      <span class="m-tab-lbl">H3</span>
+      <span class="m-tab-cnt" id="m-badge-h3">0</span>
     </button>
     <button class="m-tab" data-view="logs">
       <span class="m-tab-ico">▤</span>
@@ -563,7 +649,7 @@
     </div>
   </div>
 
-  <script src="/charts.js?v=10"></script>
-  <script src="/app.js?v=10"></script>
+  <script src="/charts.js?v=11"></script>
+  <script src="/app.js?v=11"></script>
 </body>
 </html>
