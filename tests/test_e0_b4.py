@@ -92,8 +92,25 @@ class TestB4Rules(unittest.TestCase):
             )
             self.assertEqual(frozen.direction_dir(cut), d)
             self.assertEqual(future.direction_dir(cut), d)
-            # Insufficient 1D warmup (< 25 days = 150 4H bars) returns 0.
-            self.assertEqual(frozen.direction_dir(20 * DAY - 1), 0)
+            # Insufficient 1D warmup (< 20 complete days = 120 4H bars) returns 0;
+            # once 20 complete days exist, DIR activates immediately without 5-day slope lag.
+            self.assertEqual(frozen.direction_dir(19 * DAY - 1), 0)
+            self.assertEqual(frozen.direction_dir(20 * DAY - 1), d)
+
+    def test_dir_flips_on_1d_ema20_reclaim_without_5d_lag_and_requires_4h_alignment(self):
+        # 25 days downtrend (150 4H bars), then sharp V-rebound above EMA20(1D) & EMA50(4H)
+        bars = [make_4h_bar(i, 2000.0 - i * 4.0) for i in range(150)]
+        # Add 1 full day (6 4H bars) rebounding sharply to 1900 (above EMA20(1D), while EMA20(1D) is still < 5d ago)
+        bars.extend(make_4h_bar(150 + k, 1900.0) for k in range(6))
+        ctx = EB.B4MarketContext(bars)
+        cut = bars[-1]["close_t"]
+        j = ctx.asof_1d_index(cut)
+        self.assertLess(ctx.ema20_1d[j], ctx.ema20_1d[j - 5])
+        self.assertEqual(ctx.direction_dir(cut), 1)
+        # If 4H pulls back below EMA50(4H) while 1D stays above EMA20(1D), DIR must return 0.
+        bars_conflict = bars + [make_4h_bar(156, 1200.0)]
+        ctx_conflict = EB.B4MarketContext(bars_conflict)
+        self.assertEqual(ctx_conflict.direction_dir(bars_conflict[-1]["close_t"]), 0)
 
     def test_pb_trigger_both_directions(self):
         for d in (1, -1):

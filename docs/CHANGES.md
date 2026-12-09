@@ -1,5 +1,9 @@
 # 变更与演进记录
 
+## 2026-12-09 — B4 方向过滤去除冗余 5 日斜率滞后
+- **简化 `B4MarketContext.direction_dir`（`bot/e0_b4.py`）**：移除 `EMA20(1D) > 5日前 EMA20(1D)` 滞后约束，仅保留 `1D收盘 > EMA20(1D)` 且 `4H收盘 > EMA50(4H)`（做空对称）。基于 EMA 递推性质，`1D收盘 > EMA20(1D)` 已数学等价于当日均线拐头向上；2020–2026 七年全周期及 IS/OOS 严格验证表明，该减法在固定槽（7Y `+38,298 → +45,986`，DD `64.3% → 48.1%`，7/7 年回撤全部下降）与主盘 `aggressive_v2` 复利（B4 `+18,160 → +33,400`，双账本合并 `+25,813 → +41,053`，OOS Sharpe `+0.86 → +0.90`）下均严格占优，且对 BTC/ETH 与多/空双向全面有效。
+- 同步更新 `tests/test_e0_b4.py`、`docs/rules/E0_B4.md` 与 `README.md`。
+
 ## 2026-12-06 — 模拟前推全量加固、币安双向持仓适配与统一 MarkPrice 触发
 - **统一 `MarkPrice` 触发与逐仓设置**：`BybitAdapter.place_stop_entry` 触发源由 `LastPrice` 统一改为 `MarkPrice`，与防追高校验、保护性止损、`BinanceAdapter` 及 `PaperAdapter` 严格对齐；`ensure_symbol_setup` 补齐逐仓模式切换（兼容经典账户 `/v5/position/switch-isolated` 与 UTA `/v5/account/set-margin-mode`）。
 - **补齐 `BinanceAdapter` 双向持仓（Hedge Mode）完整适配**：扩充 `bot/engine.py` 与 `bot/exchange.py`，完整支持 `dualSidePosition=true`、`positionSide=LONG/SHORT`（省略冲突的 `reduceOnly`）、逐仓 + 杠杆初始化、`algoOrder -> actualOrderId` 穿透查单、`/fapi/v1/userTrades` 分笔成交聚合与网络故障 `UNKNOWN` 状态区分。

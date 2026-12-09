@@ -7,8 +7,8 @@ Book A — E0 (E0_comp_X1_ch3):
   - Exit: 4H Wilder ATR(14) * 3.0 Chandelier trailing stop updated on closed 1H bars.
 
 Book B — B4 (independent slow trend book):
-  - Direction (DIR): complete UTC 1D close vs EMA20(1D), EMA20(1D) slope vs 5 complete
-    days prior, and closed 4H close vs EMA50(4H).
+  - Direction (DIR): complete UTC 1D close vs EMA20(1D) (mathematically equivalent to
+    1-day EMA20 slope, without 5-day lag) and closed 4H close vs EMA50(4H).
   - Entry (PB): on closed 4H bar, close breaks prior 4H extreme and at least one of the
     last 6 closed 4H bars (inclusive) touched EMA20(4H); executes at next 1H open.
   - Initial SL: fixed 5% adverse from actual entry price (outward tick rounding).
@@ -384,18 +384,17 @@ class B4MarketContext:
         """B4 DIR filter: +1 (long), -1 (short), 0 (flat)."""
         i = self.asof_4h_index(asof_close_ms)
         j = self.asof_1d_index(asof_close_ms)
-        if i < 0 or j < 5:
+        if i < 0 or j < 0:
             return 0
         e50_4h = self.ema50_4h[i]
         e20_1d = self.ema20_1d[j]
-        e20_1d_prev5 = self.ema20_1d[j - 5]
-        if e50_4h is None or e20_1d is None or e20_1d_prev5 is None:
+        if e50_4h is None or e20_1d is None:
             return 0
         c4_close = self.c4[i]["c"]
         d1_close = self.d1[j]["c"]
-        if d1_close > e20_1d and e20_1d > e20_1d_prev5 and c4_close > e50_4h:
+        if d1_close > e20_1d and c4_close > e50_4h:
             return 1
-        if d1_close < e20_1d and e20_1d < e20_1d_prev5 and c4_close < e50_4h:
+        if d1_close < e20_1d and c4_close < e50_4h:
             return -1
         return 0
 
